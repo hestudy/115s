@@ -68,6 +68,7 @@ class MainActivity : ComponentActivity() {
 private fun Pan115Root(container: AppContainer) {
     var route by remember { mutableStateOf<AppRoute>(AppRoute.Bootstrapping) }
     var browserRefreshToken by remember { mutableStateOf(0) }
+    var showUpdateDialogOnLogin by remember { mutableStateOf(false) }
 
     val updateVm: UpdateViewModel = viewModel(
         key = "app_update_vm",
@@ -118,7 +119,13 @@ private fun Pan115Root(container: AppContainer) {
                     )
                     LoginScreen(
                         viewModel = loginVm,
+                        updateState = updateState,
+                        onOpenUpdateDialog = {
+                            showUpdateDialogOnLogin = true
+                            updateVm.openAvailableDialogIfPresent()
+                        },
                         onLoginSuccess = {
+                            showUpdateDialogOnLogin = false
                             route = AppRoute.Browser
                         }
                     )
@@ -172,6 +179,7 @@ private fun Pan115Root(container: AppContainer) {
                             )
                         },
                         onRequireLogin = {
+                            showUpdateDialogOnLogin = false
                             route = AppRoute.Login
                         }
                     )
@@ -197,12 +205,17 @@ private fun Pan115Root(container: AppContainer) {
             }
         }
 
-        if (route !is AppRoute.Player) {
+        val allowUpdateOverlay = route == AppRoute.Browser ||
+            (route == AppRoute.Login && showUpdateDialogOnLogin)
+        if (allowUpdateOverlay) {
             LiquidUpdateDialogOverlay(
                 uiState = updateState,
                 onStartDownload = updateVm::startDownload,
                 onCancelDownload = updateVm::cancelDownload,
-                onDismiss = updateVm::dismissDialog,
+                onDismiss = {
+                    showUpdateDialogOnLogin = false
+                    updateVm.dismissDialog()
+                },
                 onInstallPermissionRequired = updateVm::markInstallPermissionRequired,
                 onInstallError = updateVm::reportInstallError
             )

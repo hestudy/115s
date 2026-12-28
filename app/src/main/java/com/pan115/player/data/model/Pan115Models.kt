@@ -71,7 +71,7 @@ data class UserProfile(
 )
 
 enum class FileSortOrder(val apiValue: String, val label: String) {
-    USER_PTIME("user_ptime", "最新添加"),
+    USER_PTIME("user_ptime", "添加时间"),
     FILE_NAME("file_name", "名称"),
     FILE_SIZE("file_size", "文件大小")
 }

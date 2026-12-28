@@ -75,6 +75,12 @@ class CoverCacheManager(
         }
     }
 
+    fun getCacheStats(): Pair<Int, Long> {
+        val files = coverDir.listFiles()?.filter { it.isFile && it.name.endsWith(".jpg") }.orEmpty()
+        val totalBytes = files.sumOf { it.length() }
+        return files.size to totalBytes
+    }
+
     fun clearCache() {
         coverDir.listFiles()?.forEach { it.delete() }
     }

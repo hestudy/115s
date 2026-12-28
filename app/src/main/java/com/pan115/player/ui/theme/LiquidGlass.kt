@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,8 +53,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -145,8 +153,8 @@ fun LiquidAuroraBackdrop(
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    Color(0xFF1D6FA3).copy(alpha = 0.34f * intensity),
-                    Color(0xFF0D2D4F).copy(alpha = 0.16f * intensity),
+                    Color(0xFF1D6FA3).copy(alpha = 0.32f * intensity),
+                    Color(0xFF0D2D4F).copy(alpha = 0.15f * intensity),
                     Color.Transparent
                 ),
                 center = c1,
@@ -163,8 +171,8 @@ fun LiquidAuroraBackdrop(
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    Color(0xFF4F46E5).copy(alpha = 0.24f * intensity),
-                    Color(0xFF1E1B4B).copy(alpha = 0.12f * intensity),
+                    Color(0xFF4F46E5).copy(alpha = 0.22f * intensity),
+                    Color(0xFF1E1B4B).copy(alpha = 0.11f * intensity),
                     Color.Transparent
                 ),
                 center = c2,
@@ -181,7 +189,7 @@ fun LiquidAuroraBackdrop(
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    Color(0xFF0EA5E9).copy(alpha = 0.18f * intensity),
+                    Color(0xFF0EA5E9).copy(alpha = 0.17f * intensity),
                     Color(0xFF082F49).copy(alpha = 0.08f * intensity),
                     Color.Transparent
                 ),
@@ -213,7 +221,7 @@ fun LiquidGlassSurface(
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (onClick != null && isPressed) 0.965f else 1.0f,
+        targetValue = if (onClick != null && isPressed) 0.97f else 1.0f,
         animationSpec = LiquidMotion.TactileSpring,
         label = "glass_press_scale"
     )
@@ -254,12 +262,11 @@ fun LiquidGlassSurface(
                 )
                 .drawWithContent {
                     drawContent()
-                    // Tight top-edge optical meniscus sheen drawn cleanly over surface without foggy washout
-                    val sheenHeight = minOf(size.height * 0.22f, 26.dp.toPx())
+                    val sheenHeight = minOf(size.height * 0.22f, 24.dp.toPx())
                     drawRect(
                         brush = Brush.verticalGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = (0.075f * highlightIntensity * rimBoost).coerceAtMost(0.14f)),
+                                Color.White.copy(alpha = (0.07f * highlightIntensity * rimBoost).coerceAtMost(0.14f)),
                                 accentTint.copy(alpha = 0.02f * highlightIntensity),
                                 Color.Transparent
                             ),
@@ -272,8 +279,8 @@ fun LiquidGlassSurface(
                     width = borderWidth,
                     brush = Brush.linearGradient(
                         colors = listOf(
-                            GlassRimBright.copy(alpha = (0.46f * highlightIntensity * rimBoost).coerceAtMost(0.82f)),
-                            accentTint.copy(alpha = (0.20f * highlightIntensity * rimBoost).coerceAtMost(0.50f)),
+                            GlassRimBright.copy(alpha = (0.48f * highlightIntensity * rimBoost).coerceAtMost(0.84f)),
+                            accentTint.copy(alpha = (0.22f * highlightIntensity * rimBoost).coerceAtMost(0.52f)),
                             GlassRimSubtle,
                             GlassRimBottom.copy(alpha = (0.24f * highlightIntensity).coerceAtMost(0.45f))
                         ),
@@ -288,6 +295,10 @@ fun LiquidGlassSurface(
     }
 }
 
+/**
+ * Tactile circular Liquid Glass icon button with guaranteed comfortable thumb touch target (>=42dp)
+ * while keeping the visual glass orb compact and balanced.
+ */
 @Composable
 fun LiquidGlassIconButton(
     icon: ImageVector,
@@ -295,82 +306,129 @@ fun LiquidGlassIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     size: Dp = 40.dp,
+    touchTargetSize: Dp = 44.dp,
     iconSize: Dp = 20.dp,
     tint: Color = TextPrimary,
     active: Boolean = false,
-    fillColor: Color = GlassFillHud
+    enabled: Boolean = true,
+    badgeDot: Boolean = false,
+    badgeColor: Color = SkyAccent,
+    fillColor: Color = GlassFillHud,
+    hapticEnabled: Boolean = true
 ) {
+    val haptic = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.88f else 1.0f,
+        targetValue = if (enabled && isPressed) 0.88f else 1.0f,
         animationSpec = LiquidMotion.TactileSpring,
         label = "glass_icon_scale"
     )
     val bgColor by animateColorAsState(
-        targetValue = if (active) SkyAccent.copy(alpha = 0.28f) else fillColor,
+        targetValue = when {
+            !enabled -> fillColor.copy(alpha = fillColor.alpha * 0.45f)
+            active -> SkyAccent.copy(alpha = 0.28f)
+            else -> fillColor
+        },
         animationSpec = tween(220),
         label = "glass_icon_bg"
     )
     val rimTopColor by animateColorAsState(
-        targetValue = if (active) SkyAccent.copy(alpha = 0.75f) else Color.White.copy(alpha = 0.36f),
+        targetValue = when {
+            !enabled -> Color.White.copy(alpha = 0.12f)
+            active -> SkyAccent.copy(alpha = 0.78f)
+            else -> Color.White.copy(alpha = 0.36f)
+        },
         animationSpec = tween(220),
         label = "glass_icon_rim"
     )
+    val effectiveTouch = maxOf(size, touchTargetSize)
 
     Box(
         modifier = modifier
-            .size(size)
+            .sizeIn(minWidth = effectiveTouch, minHeight = effectiveTouch)
+            .semantics {
+                this.contentDescription = contentDescription
+            }
             .clickable(
+                enabled = enabled,
+                role = Role.Button,
                 interactionSource = interactionSource,
                 indication = null,
-                onClick = onClick
+                onClick = {
+                    if (hapticEnabled) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                    onClick()
+                }
             ),
         contentAlignment = Alignment.Center
     ) {
         Box(
             modifier = Modifier
-                .fillMaxSize()
+                .size(size)
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
                 }
-                .clip(CircleShape)
-                .background(bgColor)
-                .drawBehind {
-                    drawCircle(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(Color.White.copy(alpha = 0.12f), Color.Transparent),
-                            startY = 0f,
-                            endY = this.size.height * 0.45f
-                        )
-                    )
-                }
-                .border(
-                    width = 1.dp,
-                    brush = Brush.linearGradient(
-                        colors = listOf(
-                            rimTopColor,
-                            Color.White.copy(alpha = 0.08f),
-                            Color.White.copy(alpha = 0.20f)
-                        )
-                    ),
-                    shape = CircleShape
-                ),
-            contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = if (active) IceCyan else tint,
-                modifier = Modifier.size(iconSize)
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .background(bgColor)
+                    .drawBehind {
+                        drawCircle(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(Color.White.copy(alpha = if (enabled) 0.12f else 0.04f), Color.Transparent),
+                                startY = 0f,
+                                endY = this.size.height * 0.45f
+                            )
+                        )
+                    }
+                    .border(
+                        width = 1.dp,
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                rimTopColor,
+                                Color.White.copy(alpha = 0.08f),
+                                Color.White.copy(alpha = 0.20f)
+                            )
+                        ),
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = when {
+                        !enabled -> TextTertiary.copy(alpha = 0.5f)
+                        active -> IceCyan
+                        else -> tint
+                    },
+                    modifier = Modifier.size(iconSize)
+                )
+            }
+
+            if (badgeDot) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = (-1).dp, y = 1.dp)
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(badgeColor)
+                        .border(1.5.dp, ObsidianBg, CircleShape)
+                )
+            }
         }
     }
 }
 
 /**
- * Tactile Liquid Glass pill chip with single-line tabular typography and optional minHeight for footer actions.
+ * Tactile Liquid Glass pill chip with single-line tabular typography, stable hit box,
+ * optional leading & trailing icons, and haptic feedback.
  */
 @Composable
 fun LiquidGlassPill(
@@ -380,20 +438,27 @@ fun LiquidGlassPill(
     modifier: Modifier = Modifier,
     accentColor: Color = SkyAccent,
     icon: ImageVector? = null,
-    minHeight: Dp = 32.dp,
-    destructive: Boolean = false
+    trailingIcon: ImageVector? = null,
+    minHeight: Dp = 36.dp,
+    minTouchHeight: Dp = 44.dp,
+    horizontalPadding: Dp = 13.dp,
+    destructive: Boolean = false,
+    enabled: Boolean = true,
+    hapticEnabled: Boolean = true
 ) {
+    val haptic = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.93f else 1.0f,
+        targetValue = if (enabled && isPressed) 0.94f else 1.0f,
         animationSpec = LiquidMotion.TactileSpring,
         label = "pill_scale"
     )
     val effectiveAccent = if (destructive) DangerRed else accentColor
     val bgColor by animateColorAsState(
         targetValue = when {
-            destructive -> DangerRed.copy(alpha = 0.14f)
+            !enabled -> GlassFillSubtle.copy(alpha = 0.35f)
+            destructive -> DangerRed.copy(alpha = if (selected) 0.30f else 0.14f)
             selected -> effectiveAccent.copy(alpha = 0.26f)
             else -> GlassFillSubtle
         },
@@ -402,8 +467,9 @@ fun LiquidGlassPill(
     )
     val borderColor by animateColorAsState(
         targetValue = when {
-            destructive -> DangerRed.copy(alpha = 0.55f)
-            selected -> effectiveAccent.copy(alpha = 0.78f)
+            !enabled -> Color.White.copy(alpha = 0.10f)
+            destructive -> DangerRed.copy(alpha = if (selected) 0.85f else 0.55f)
+            selected -> effectiveAccent.copy(alpha = 0.80f)
             else -> Color.White.copy(alpha = 0.20f)
         },
         animationSpec = tween(220),
@@ -411,7 +477,8 @@ fun LiquidGlassPill(
     )
     val textColor by animateColorAsState(
         targetValue = when {
-            destructive -> Color(0xFFFDA4AF)
+            !enabled -> TextTertiary
+            destructive -> if (selected) Color.White else Color(0xFFFDA4AF)
             selected -> TextPrimary
             else -> TextSecondary
         },
@@ -419,129 +486,218 @@ fun LiquidGlassPill(
         label = "pill_text"
     )
 
-    Box(
-        modifier = modifier.clickable(
-            interactionSource = interactionSource,
-            indication = null,
-            onClick = onClick
-        ),
-        propagateMinConstraints = true
-    ) {
-        Row(
-            modifier = Modifier
-                .heightIn(min = minHeight)
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
+    Layout(
+        modifier = modifier
+            .semantics {
+                this.selected = selected
+            }
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = {
+                    if (hapticEnabled) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                    onClick()
                 }
-                .clip(RoundedCornerShape(50))
-                .background(bgColor)
-                .drawBehind {
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = if (selected) 0.14f else 0.06f),
-                                Color.Transparent
-                            ),
-                            startY = 0f,
-                            endY = size.height * 0.42f
+            ),
+        content = {
+            Row(
+                modifier = Modifier
+                    .heightIn(min = minHeight)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                    }
+                    .clip(RoundedCornerShape(50))
+                    .background(bgColor)
+                    .drawBehind {
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = if (selected) 0.14f else 0.06f),
+                                    Color.Transparent
+                                ),
+                                startY = 0f,
+                                endY = size.height * 0.42f
+                            )
                         )
+                    }
+                    .border(
+                        width = 1.dp,
+                        brush = Brush.linearGradient(
+                            colors = listOf(borderColor, Color.White.copy(alpha = 0.06f), borderColor.copy(alpha = 0.45f))
+                        ),
+                        shape = RoundedCornerShape(50)
+                    )
+                    .padding(horizontal = horizontalPadding, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                if (icon != null) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = if (destructive) DangerRed else if (selected) effectiveAccent else TextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
+                Text(
+                    text = label,
+                    color = textColor,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    fontWeight = if (selected || destructive) FontWeight.SemiBold else FontWeight.Medium,
+                    style = TextStyle(
+                        fontFeatureSettings = "tnum",
+                        platformStyle = PlatformTextStyle(includeFontPadding = false)
+                    )
+                )
+                if (trailingIcon != null) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Icon(
+                        imageVector = trailingIcon,
+                        contentDescription = null,
+                        tint = if (selected) effectiveAccent else TextSecondary,
+                        modifier = Modifier.size(15.dp)
                     )
                 }
-                .border(
-                    width = 1.dp,
-                    brush = Brush.linearGradient(
-                        colors = listOf(borderColor, Color.White.copy(alpha = 0.06f), borderColor.copy(alpha = 0.45f))
-                    ),
-                    shape = RoundedCornerShape(50)
-                )
-                .padding(horizontal = 13.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
-        ) {
-            if (icon != null) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = if (destructive) DangerRed else if (selected) effectiveAccent else TextSecondary,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
             }
-            Text(
-                text = label,
-                color = textColor,
-                fontSize = 12.sp,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-                fontWeight = if (selected || destructive) FontWeight.SemiBold else FontWeight.Medium,
-                style = TextStyle(
-                    fontFeatureSettings = "tnum",
-                    platformStyle = PlatformTextStyle(includeFontPadding = false)
-                )
+        }
+    ) { measurables, constraints ->
+        val childConstraints = constraints.copy(minHeight = 0)
+        val placeable = measurables.first().measure(childConstraints)
+        val minTouchPx = maxOf(minHeight, minTouchHeight).roundToPx()
+        val layoutHeight = maxOf(placeable.height, minTouchPx)
+            .coerceIn(constraints.minHeight, constraints.maxHeight)
+        val layoutWidth = placeable.width.coerceIn(constraints.minWidth, constraints.maxWidth)
+        layout(layoutWidth, layoutHeight) {
+            placeable.placeRelative(
+                x = (layoutWidth - placeable.width) / 2,
+                y = (layoutHeight - placeable.height) / 2
             )
         }
     }
 }
 
 /**
- * Custom Liquid Glass Toggle Switch matching the Fresnel glass rim language (replaces flat M3 Switch).
+ * Custom Liquid Glass Toggle Switch matching the Fresnel glass rim language with tactile haptics.
  */
 @Composable
 fun LiquidGlassSwitch(
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
+    onCheckedChange: ((Boolean) -> Unit)?,
     modifier: Modifier = Modifier,
     accentColor: Color = SkyAccent
 ) {
+    val haptic = LocalHapticFeedback.current
     val thumbOffset by animateDpAsState(
         targetValue = if (checked) 21.dp else 3.dp,
         animationSpec = LiquidMotion.TabSlideSpring,
         label = "glass_switch_thumb"
     )
     val trackBg by animateColorAsState(
-        targetValue = if (checked) accentColor.copy(alpha = 0.34f) else GlassFillSubtle,
+        targetValue = if (checked) accentColor.copy(alpha = 0.36f) else GlassFillSubtle,
         animationSpec = tween(220),
         label = "glass_switch_bg"
     )
     val borderColor by animateColorAsState(
-        targetValue = if (checked) accentColor.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.22f),
+        targetValue = if (checked) accentColor.copy(alpha = 0.80f) else Color.White.copy(alpha = 0.22f),
         animationSpec = tween(220),
         label = "glass_switch_border"
     )
 
-    Box(
-        modifier = modifier
-            .size(width = 48.dp, height = 28.dp)
-            .clip(RoundedCornerShape(50))
-            .background(trackBg)
-            .border(
-                width = 1.dp,
-                brush = Brush.linearGradient(
-                    colors = listOf(borderColor, Color.White.copy(alpha = 0.08f), borderColor.copy(alpha = 0.5f))
-                ),
-                shape = RoundedCornerShape(50)
-            )
+    val containerModifier = if (onCheckedChange != null) {
+        modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 36.dp)
             .clickable(
+                role = Role.Switch,
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
-            ) { onCheckedChange(!checked) },
-        contentAlignment = Alignment.CenterStart
+            ) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onCheckedChange(!checked)
+            }
+    } else {
+        modifier.sizeIn(minWidth = 48.dp, minHeight = 28.dp)
+    }
+
+    Box(
+        modifier = containerModifier,
+        contentAlignment = Alignment.Center
     ) {
         Box(
             modifier = Modifier
-                .offset(x = thumbOffset)
-                .size(22.dp)
-                .clip(CircleShape)
-                .background(
-                    Brush.verticalGradient(
-                        colors = if (checked) listOf(Color.White, Color(0xFFE0F2FE))
-                        else listOf(Color(0xFFCBD5E1), Color(0xFF94A3B8))
+                .size(width = 48.dp, height = 28.dp)
+                .clip(RoundedCornerShape(50))
+                .background(trackBg)
+                .border(
+                    width = 1.dp,
+                    brush = Brush.linearGradient(
+                        colors = listOf(borderColor, Color.White.copy(alpha = 0.08f), borderColor.copy(alpha = 0.5f))
+                    ),
+                    shape = RoundedCornerShape(50)
+                ),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffset)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = if (checked) listOf(Color.White, Color(0xFFE0F2FE))
+                            else listOf(Color(0xFFCBD5E1), Color(0xFF94A3B8))
+                        )
                     )
+                    .border(0.75.dp, Color.White.copy(alpha = 0.65f), CircleShape)
+            )
+        }
+    }
+}
+
+/**
+ * Floating Liquid Glass notification pill used for non-intrusive confirmations and feedback.
+ */
+@Composable
+fun LiquidGlassToast(
+    message: String,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    accentColor: Color = IceCyan
+) {
+    LiquidGlassSurface(
+        modifier = modifier,
+        shape = RoundedCornerShape(50),
+        tintColor = Color(0xE60B1323),
+        accentTint = accentColor,
+        highlightIntensity = 1.2f
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(16.dp)
                 )
-                .border(0.75.dp, Color.White.copy(alpha = 0.65f), CircleShape)
-        )
+            }
+            Text(
+                text = message,
+                color = TextPrimary,
+                style = MaterialTheme.typography.labelLarge.merge(TextStyle(fontFeatureSettings = "tnum"))
+            )
+        }
     }
 }
 
@@ -558,6 +714,7 @@ fun LiquidSegmentedControl(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val haptic = LocalHapticFeedback.current
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
@@ -634,10 +791,17 @@ fun LiquidSegmentedControl(
                         .weight(1f)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(20.dp))
+                        .semantics { this.selected = isSelected }
                         .clickable(
+                            role = Role.Tab,
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
-                        ) { onSelect(idx) }
+                        ) {
+                            if (!isSelected) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            onSelect(idx)
+                        }
                         .testTag(item.testTag),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center

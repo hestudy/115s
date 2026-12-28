@@ -15,15 +15,15 @@ val DeepSapphire = Color(0xFF0B1528)
 val SlateSurface = Color(0xFF0E1626)
 val SlateCard = Color(0xFF141E30)
 
-val GlassFillDark = Color(0x88111A2B)
-val GlassFillElevated = Color(0xA6162238)
-val GlassFillHud = Color(0x9E0A101D)
-val GlassFillSubtle = Color(0x5218263E)
+val GlassFillDark = Color(0x9610192A)
+val GlassFillElevated = Color(0xB8152238)
+val GlassFillHud = Color(0xB309101E)
+val GlassFillSubtle = Color(0x5E18263E)
 
-val GlassRimBright = Color(0x70FFFFFF)
-val GlassRimCyan = Color(0x457DD3FC)
-val GlassRimSubtle = Color(0x1AFFFFFF)
-val GlassRimBottom = Color(0x30C4B5FD)
+val GlassRimBright = Color(0x78FFFFFF)
+val GlassRimCyan = Color(0x4D7DD3FC)
+val GlassRimSubtle = Color(0x1EFFFFFF)
+val GlassRimBottom = Color(0x36C4B5FD)
 
 val SkyAccent = Color(0xFF56CCF2)
 val IceCyan = Color(0xFF7DD3FC)
@@ -31,7 +31,8 @@ val LiquidViolet = Color(0xFF818CF8)
 val VipAmber = Color(0xFFFBBF24)
 val VipGlow = Color(0x55F59E0B)
 val TextPrimary = Color(0xFFF8FAFC)
-val TextSecondary = Color(0xFF94A3B8)
+val TextSecondary = Color(0xFFA5B4C8)
+val TextTertiary = Color(0xFF7B8CA3)
 val DangerRed = Color(0xFFFB7185)
 val EmeraldOk = Color(0xFF34D399)
 
@@ -52,8 +53,8 @@ private val LiquidCinemaScheme = darkColorScheme(
 
 private val LiquidTypography = Typography(
     headlineSmall = TextStyle(
-        fontSize = 23.sp,
-        lineHeight = 30.sp,
+        fontSize = 22.sp,
+        lineHeight = 29.sp,
         fontWeight = FontWeight.Bold,
         letterSpacing = (-0.3).sp
     ),
@@ -75,7 +76,7 @@ private val LiquidTypography = Typography(
     ),
     bodySmall = TextStyle(
         fontSize = 12.sp,
-        lineHeight = 16.sp,
+        lineHeight = 17.sp,
         fontWeight = FontWeight.Normal
     ),
     labelLarge = TextStyle(
@@ -89,8 +90,8 @@ private val LiquidTypography = Typography(
         fontWeight = FontWeight.Medium
     ),
     labelSmall = TextStyle(
-        fontSize = 10.sp,
-        lineHeight = 14.sp,
+        fontSize = 11.sp,
+        lineHeight = 15.sp,
         fontWeight = FontWeight.Medium
     )
 )

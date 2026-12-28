@@ -11,6 +11,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,10 +20,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,14 +40,21 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.ViewList
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GridView
@@ -51,6 +63,8 @@ import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.ViewModule
@@ -61,9 +75,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -75,10 +90,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,11 +109,14 @@ import coil.compose.AsyncImage
 import com.pan115.player.data.local.PlaybackHistoryEntity
 import com.pan115.player.data.model.CloudItem
 import com.pan115.player.data.model.FileSortOrder
+import com.pan115.player.data.model.LoginApp
 import com.pan115.player.data.model.Pan115Credential
 import com.pan115.player.data.model.UserSettings
 import com.pan115.player.domain.BoostSpeedHelper
 import com.pan115.player.domain.BtFolderProcessor
 import com.pan115.player.ui.common.RiskControlWebDialog
+import com.pan115.player.ui.theme.DangerRed
+import com.pan115.player.ui.theme.EmeraldOk
 import com.pan115.player.ui.theme.GlassFillDark
 import com.pan115.player.ui.theme.GlassFillElevated
 import com.pan115.player.ui.theme.GlassFillHud
@@ -103,15 +127,17 @@ import com.pan115.player.ui.theme.LiquidGlassIconButton
 import com.pan115.player.ui.theme.LiquidGlassPill
 import com.pan115.player.ui.theme.LiquidGlassSurface
 import com.pan115.player.ui.theme.LiquidGlassSwitch
+import com.pan115.player.ui.theme.LiquidGlassToast
 import com.pan115.player.ui.theme.MicroBadgeTextStyle
 import com.pan115.player.ui.theme.SkyAccent
 import com.pan115.player.ui.theme.TextPrimary
 import com.pan115.player.ui.theme.TextSecondary
+import com.pan115.player.ui.theme.TextTertiary
 import com.pan115.player.ui.theme.VipAmber
 import com.pan115.player.ui.update.UpdateUiState
+import kotlinx.coroutines.delay
 import java.io.File
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowserScreen(
     viewModel: BrowserViewModel,
@@ -124,11 +150,92 @@ fun BrowserScreen(
     val state by viewModel.uiState.collectAsState()
     val credential by viewModel.credential.collectAsState()
     val recentHistory by viewModel.recentHistory.collectAsState()
-    var showSettingsSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.authExpired) {
         if (state.authExpired) {
             onRequireLogin()
+        }
+    }
+
+    BrowserScreenContent(
+        state = state,
+        credential = credential,
+        recentHistory = recentHistory,
+        updateState = updateState,
+        onNavigateUp = { viewModel.navigateUp() },
+        onNavigateBreadcrumb = viewModel::navigateToBreadcrumb,
+        onOpenFolder = viewModel::openFolder,
+        onPlayVideo = onPlayVideo,
+        onPlayHistory = onPlayHistory,
+        onRemoveHistory = viewModel::removeHistoryItem,
+        onRefresh = viewModel::refreshCurrentFolder,
+        onLoadMore = viewModel::loadMore,
+        onSearchQueryChange = viewModel::updateSearchQuery,
+        onItemFilterChange = viewModel::updateItemFilter,
+        onPrefetchCovers = { viewModel.prefetchSubfolderCovers() },
+        onCycleViewMode = viewModel::cycleGridColumns,
+        onSetViewMode = viewModel::setGridColumns,
+        onToggleFilterNonVideo = viewModel::updateFilterNonVideo,
+        onSelectMinSizeMb = viewModel::updateMinVideoSizeMb,
+        onToggleFolderImageCover = viewModel::updateUseFolderImageCover,
+        onTogglePreferOriginal = viewModel::updatePreferOriginal,
+        onSelectLongPressSpeed = viewModel::updateLongPressBoostSpeed,
+        onSelectSort = viewModel::updateSort,
+        onToggleSortDirection = viewModel::toggleSortDirection,
+        onCheckForUpdate = onCheckForUpdate,
+        onClearCoverCache = viewModel::clearCoverCache,
+        onRefreshCacheStats = viewModel::refreshCoverCacheStats,
+        onConsumeToast = viewModel::consumeToast,
+        onDismissRiskControl = viewModel::dismissRiskControl,
+        onRetryRiskControl = viewModel::retryAfterRiskControl,
+        onLogout = { viewModel.logout(onRequireLogin) }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BrowserScreenContent(
+    state: BrowserUiState,
+    credential: Pan115Credential,
+    recentHistory: List<PlaybackHistoryEntity>,
+    updateState: UpdateUiState = UpdateUiState(),
+    initialShowSettings: Boolean = false,
+    onNavigateUp: () -> Unit,
+    onNavigateBreadcrumb: (Int) -> Unit,
+    onOpenFolder: (CloudItem) -> Unit,
+    onPlayVideo: (CloudItem) -> Unit,
+    onPlayHistory: (PlaybackHistoryEntity) -> Unit,
+    onRemoveHistory: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onLoadMore: () -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onItemFilterChange: (BrowserItemFilter) -> Unit,
+    onPrefetchCovers: () -> Unit,
+    onCycleViewMode: () -> Unit,
+    onSetViewMode: (Int) -> Unit,
+    onToggleFilterNonVideo: (Boolean) -> Unit,
+    onSelectMinSizeMb: (Int) -> Unit,
+    onToggleFolderImageCover: (Boolean) -> Unit,
+    onTogglePreferOriginal: (Boolean) -> Unit,
+    onSelectLongPressSpeed: (Float) -> Unit,
+    onSelectSort: (FileSortOrder, Boolean) -> Unit,
+    onToggleSortDirection: () -> Unit,
+    onCheckForUpdate: () -> Unit,
+    onClearCoverCache: () -> Unit,
+    onRefreshCacheStats: () -> Unit,
+    onConsumeToast: () -> Unit,
+    onDismissRiskControl: () -> Unit,
+    onRetryRiskControl: () -> Unit,
+    onLogout: () -> Unit
+) {
+    var showSettingsSheet by remember { mutableStateOf(initialShowSettings) }
+    var isSearchExpanded by remember { mutableStateOf(false) }
+    val searchFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(isSearchExpanded) {
+        if (isSearchExpanded) {
+            delay(80L)
+            runCatching { searchFocusRequester.requestFocus() }
         }
     }
 
@@ -138,12 +245,28 @@ fun BrowserScreen(
         }
     }
 
-    BackHandler(enabled = !state.isAtRoot) {
-        viewModel.navigateUp()
+    LaunchedEffect(state.toastMessage) {
+        if (state.toastMessage != null) {
+            delay(2200L)
+            onConsumeToast()
+        }
     }
 
+    BackHandler(enabled = isSearchExpanded || !state.isAtRoot) {
+        if (isSearchExpanded) {
+            isSearchExpanded = false
+            onSearchQueryChange("")
+        } else {
+            onNavigateUp()
+        }
+    }
+
+    val visibleItems = state.visibleItems
+    val gridCols = state.settings.gridColumns.coerceIn(1, 3)
+    val pullRefreshState = rememberPullToRefreshState()
+
     Box(modifier = Modifier.fillMaxSize()) {
-        LiquidAuroraBackdrop(intensity = 0.9f, animate = !showSettingsSheet)
+        LiquidAuroraBackdrop(intensity = 0.88f, animate = !showSettingsSheet)
 
         Column(
             modifier = Modifier
@@ -154,7 +277,7 @@ fun BrowserScreen(
             LiquidGlassSurface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 shape = RoundedCornerShape(24.dp),
                 tintColor = GlassFillElevated,
                 highlightIntensity = 1.15f
@@ -162,24 +285,25 @@ fun BrowserScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (!state.isAtRoot) {
                         LiquidGlassIconButton(
                             icon = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "返回上一级",
-                            onClick = { viewModel.navigateUp() },
+                            onClick = onNavigateUp,
                             size = 38.dp,
+                            touchTargetSize = 42.dp,
                             iconSize = 19.dp
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                     }
 
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .padding(start = if (state.isAtRoot) 6.dp else 0.dp)
+                            .padding(start = if (state.isAtRoot) 8.dp else 0.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
@@ -206,9 +330,18 @@ fun BrowserScreen(
                                 )
                             }
                         }
-                        if (state.totalCount > 0) {
+                        val subtitle = when {
+                            state.searchQuery.isNotBlank() || state.itemFilter != BrowserItemFilter.ALL ->
+                                "筛选 ${visibleItems.size} / ${state.displayItems.size} 项"
+                            state.totalCount > 0 ->
+                                "显示 ${state.displayItems.size} / 共 ${state.totalCount} 项"
+                            state.displayItems.isNotEmpty() ->
+                                "共 ${state.displayItems.size} 项"
+                            else -> ""
+                        }
+                        if (subtitle.isNotEmpty()) {
                             Text(
-                                text = "显示 ${state.displayItems.size} / 共 ${state.totalCount} 项",
+                                text = subtitle,
                                 style = MaterialTheme.typography.labelSmall.merge(
                                     TextStyle(fontFeatureSettings = "tnum")
                                 ),
@@ -217,38 +350,59 @@ fun BrowserScreen(
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (!isSearchExpanded) {
+                            LiquidGlassIconButton(
+                                icon = Icons.Default.Search,
+                                contentDescription = "搜索当前目录",
+                                onClick = { isSearchExpanded = true },
+                                active = state.searchQuery.isNotBlank(),
+                                size = 36.dp,
+                                touchTargetSize = 44.dp,
+                                iconSize = 18.dp,
+                                modifier = Modifier.testTag("btn_browser_search")
+                            )
+                        }
+
                         val hasCoverTargets = state.displayItems.any { it.isDirectory || it.isVideo }
                         if (hasCoverTargets) {
                             LiquidGlassIconButton(
                                 icon = Icons.Default.PhotoLibrary,
-                                contentDescription = "加载封面",
-                                onClick = { viewModel.prefetchSubfolderCovers() },
+                                contentDescription = "批量提取视频封面",
+                                onClick = onPrefetchCovers,
                                 active = state.isPrefetchingFolderCovers,
-                                size = 38.dp,
+                                size = 36.dp,
+                                touchTargetSize = 44.dp,
                                 iconSize = 18.dp,
                                 modifier = Modifier.testTag("btn_load_folder_covers")
                             )
                         }
+
                         LiquidGlassIconButton(
-                            icon = if (state.settings.gridColumns == 2) Icons.Default.ViewModule else Icons.Default.GridView,
-                            contentDescription = "切换网格列数",
-                            onClick = { viewModel.toggleGridColumns() },
-                            size = 38.dp,
-                            iconSize = 18.dp
+                            icon = when (gridCols) {
+                                1 -> Icons.AutoMirrored.Filled.ViewList
+                                2 -> Icons.Default.GridView
+                                else -> Icons.Default.ViewModule
+                            },
+                            contentDescription = "切换视图模式",
+                            onClick = onCycleViewMode,
+                            size = 36.dp,
+                            touchTargetSize = 44.dp,
+                            iconSize = 18.dp,
+                            modifier = Modifier.testTag("btn_toggle_view_mode")
                         )
-                        LiquidGlassIconButton(
-                            icon = Icons.Default.Refresh,
-                            contentDescription = "刷新目录",
-                            onClick = { viewModel.refreshCurrentFolder() },
-                            size = 38.dp,
-                            iconSize = 18.dp
-                        )
+
                         LiquidGlassIconButton(
                             icon = Icons.Default.Tune,
                             contentDescription = "BT 过滤与设置",
-                            onClick = { showSettingsSheet = true },
-                            size = 38.dp,
+                            onClick = {
+                                onRefreshCacheStats()
+                                showSettingsSheet = true
+                            },
+                            badgeDot = updateState.latestRelease != null,
+                            badgeColor = SkyAccent,
+                            size = 36.dp,
+                            touchTargetSize = 44.dp,
                             iconSize = 18.dp,
                             modifier = Modifier.testTag("btn_browser_settings")
                         )
@@ -256,7 +410,100 @@ fun BrowserScreen(
                 }
             }
 
-            // Floating Breadcrumb Ribbon
+            // Collapsible Inline Liquid Glass Search Capsule (clear inside + clean "取消" exit)
+            AnimatedVisibility(
+                visible = isSearchExpanded,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LiquidGlassSurface(
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(18.dp),
+                        tintColor = GlassFillDark,
+                        accentTint = IceCyan
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 44.dp)
+                                .padding(start = 12.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = null,
+                                tint = IceCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Box(modifier = Modifier.weight(1f)) {
+                                if (state.searchQuery.isEmpty()) {
+                                    Text(
+                                        text = "筛选当前目录影片或文件夹名称...",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = TextTertiary
+                                    )
+                                }
+                                BasicTextField(
+                                    value = state.searchQuery,
+                                    onValueChange = onSearchQueryChange,
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = TextPrimary),
+                                    cursorBrush = SolidColor(SkyAccent),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(searchFocusRequester)
+                                        .testTag("browser_search_input")
+                                )
+                            }
+                            if (state.searchQuery.isNotEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clickable { onSearchQueryChange("") },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.14f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "清除搜索词",
+                                            tint = TextPrimary,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    LiquidGlassPill(
+                        label = "取消",
+                        selected = false,
+                        minHeight = 36.dp,
+                        horizontalPadding = 12.dp,
+                        onClick = {
+                            isSearchExpanded = false
+                            onSearchQueryChange("")
+                        },
+                        modifier = Modifier.testTag("btn_cancel_search")
+                    )
+                }
+            }
+
+            // Auto-scrolling Breadcrumb Ribbon
             AnimatedVisibility(
                 visible = state.breadcrumbs.size > 1,
                 enter = slideInVertically { -it / 2 } + fadeIn(),
@@ -264,7 +511,24 @@ fun BrowserScreen(
             ) {
                 BreadcrumbBar(
                     breadcrumbs = state.breadcrumbs,
-                    onClick = viewModel::navigateToBreadcrumb
+                    onClick = onNavigateBreadcrumb
+                )
+            }
+
+            // Quick Filter + Sort Direction Ribbon (visible whenever directory has items)
+            if (state.displayItems.isNotEmpty()) {
+                QuickFilterSortBar(
+                    activeFilter = state.itemFilter,
+                    sortOrder = state.settings.sortOrder,
+                    sortAscending = state.settings.sortAscending,
+                    filterNonVideoActive = state.settings.filterNonVideoFiles,
+                    minVideoSizeMb = state.settings.minVideoSizeMb,
+                    onSelectFilter = onItemFilterChange,
+                    onToggleSortDirection = onToggleSortDirection,
+                    onOpenSettings = {
+                        onRefreshCacheStats()
+                        showSettingsSheet = true
+                    }
                 )
             }
 
@@ -311,200 +575,246 @@ fun BrowserScreen(
                             LiquidGlassPill(
                                 label = "重试加载",
                                 selected = true,
-                                onClick = { viewModel.refreshCurrentFolder() }
+                                icon = Icons.Default.Refresh,
+                                onClick = onRefresh
                             )
                         }
                     }
                 }
             } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(state.settings.gridColumns.coerceIn(2, 3)),
-                    contentPadding = PaddingValues(
-                        start = 12.dp,
-                        end = 12.dp,
-                        top = 6.dp,
-                        bottom = 28.dp
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .navigationBarsPadding()
-                        .testTag("browser_grid")
+                val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                PullToRefreshBox(
+                    isRefreshing = state.isLoading && state.displayItems.isNotEmpty(),
+                    onRefresh = onRefresh,
+                    state = pullRefreshState,
+                    indicator = {
+                        PullToRefreshDefaults.Indicator(
+                            state = pullRefreshState,
+                            isRefreshing = state.isLoading && state.displayItems.isNotEmpty(),
+                            containerColor = Color(0xFF101C30),
+                            color = SkyAccent,
+                            modifier = Modifier.align(Alignment.TopCenter)
+                        )
+                    },
+                    modifier = Modifier.weight(1f)
                 ) {
-                    if (state.isLoading || state.isPrefetchingFolderCovers) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            LiquidGlassSurface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(14.dp),
-                                tintColor = GlassFillDark
-                            ) {
-                                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                                    LinearProgressIndicator(
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(gridCols),
+                        contentPadding = PaddingValues(
+                            start = 12.dp,
+                            end = 12.dp,
+                            top = 4.dp,
+                            bottom = navBottomPadding + 28.dp
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("browser_grid")
+                    ) {
+                        if (state.isPrefetchingFolderCovers) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                LiquidGlassSurface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(16.dp),
+                                    tintColor = GlassFillElevated,
+                                    accentTint = IceCyan
+                                ) {
+                                    Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(3.dp)
-                                            .clip(RoundedCornerShape(2.dp)),
-                                        color = SkyAccent,
-                                        trackColor = Color.White.copy(alpha = 0.12f)
-                                    )
-                                    state.folderCoverProgress?.let { msg ->
-                                        Text(
-                                            text = msg,
-                                            style = MaterialTheme.typography.labelSmall.merge(
-                                                TextStyle(fontFeatureSettings = "tnum")
-                                            ),
-                                            color = IceCyan,
-                                            modifier = Modifier.padding(top = 6.dp)
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = state.folderCoverProgress ?: "正在抽取视频关键帧封面...",
+                                                style = MaterialTheme.typography.labelMedium.merge(
+                                                    TextStyle(fontFeatureSettings = "tnum")
+                                                ),
+                                                color = IceCyan
+                                            )
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            LinearProgressIndicator(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(3.dp)
+                                                    .clip(RoundedCornerShape(2.dp)),
+                                                color = SkyAccent,
+                                                trackColor = Color.White.copy(alpha = 0.14f)
+                                            )
+                                        }
+                                        LiquidGlassPill(
+                                            label = "停止",
+                                            selected = false,
+                                            destructive = true,
+                                            icon = Icons.Default.Stop,
+                                            minHeight = 32.dp,
+                                            onClick = onPrefetchCovers
                                         )
                                     }
                                 }
                             }
                         }
-                    }
 
-                    if (state.isAtRoot && recentHistory.isNotEmpty()) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            RecentHistorySection(
-                                history = recentHistory,
-                                onPlayHistory = onPlayHistory
-                            )
-                        }
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(start = 4.dp, top = 4.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Folder,
-                                    contentDescription = null,
-                                    tint = VipAmber,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "云端目录",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = TextPrimary
+                        if (state.isAtRoot &&
+                            recentHistory.isNotEmpty() &&
+                            state.searchQuery.isBlank() &&
+                            state.itemFilter == BrowserItemFilter.ALL
+                        ) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                RecentHistorySection(
+                                    history = recentHistory,
+                                    onPlayHistory = onPlayHistory,
+                                    onRemoveHistory = onRemoveHistory
                                 )
                             }
-                        }
-                    }
-
-                    if (!state.errorMessage.isNullOrBlank()) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            LiquidGlassSurface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(14.dp),
-                                tintColor = GlassFillElevated
-                            ) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = state.errorMessage.orEmpty(),
-                                        color = MaterialTheme.colorScheme.error,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    LiquidGlassPill(
-                                        label = "重试",
-                                        selected = true,
-                                        onClick = { viewModel.refreshCurrentFolder() }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (state.displayItems.isEmpty() && !state.isLoading) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            LiquidGlassSurface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 24.dp),
-                                shape = RoundedCornerShape(22.dp),
-                                tintColor = GlassFillDark
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 36.dp, horizontal = 20.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
+                                    modifier = Modifier.padding(start = 4.dp, top = 4.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Movie,
+                                        imageVector = Icons.Default.Folder,
                                         contentDescription = null,
-                                        tint = TextSecondary,
-                                        modifier = Modifier.size(44.dp)
+                                        tint = VipAmber,
+                                        modifier = Modifier.size(16.dp)
                                     )
-                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = if (state.rawItems.isNotEmpty()) {
-                                            "当前文件夹文件已被 BT 过滤规则隐藏（原 ${state.rawItems.size} 项）"
-                                        } else {
-                                            "空文件夹"
-                                        },
-                                        color = TextSecondary,
-                                        style = MaterialTheme.typography.bodyMedium
+                                        text = "云端目录",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = TextPrimary
                                     )
-                                    if (state.rawItems.isNotEmpty() && state.settings.filterNonVideoFiles) {
-                                        Spacer(modifier = Modifier.height(12.dp))
+                                }
+                            }
+                        }
+
+                        if (!state.errorMessage.isNullOrBlank()) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                LiquidGlassSurface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp),
+                                    tintColor = GlassFillElevated
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = state.errorMessage.orEmpty(),
+                                            color = MaterialTheme.colorScheme.error,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
                                         LiquidGlassPill(
-                                            label = "显示全部文件",
+                                            label = "重试",
                                             selected = true,
-                                            onClick = { viewModel.updateFilterNonVideo(false) }
+                                            onClick = onRefresh
                                         )
                                     }
                                 }
                             }
                         }
-                    } else {
-                        items(state.displayItems, key = { it.id }) { item ->
-                            if (item.isDirectory) {
-                                FolderCard(
-                                    folder = item,
-                                    singleMainVideo = state.folderCoverMap[item.id],
-                                    onOpenFolder = { viewModel.openFolder(item) },
-                                    onQuickPlayVideo = onPlayVideo,
-                                    modifier = Modifier.animateItem()
-                                )
-                            } else {
-                                VideoCoverCard(
-                                    item = item,
-                                    onClick = { onPlayVideo(item) },
-                                    modifier = Modifier.animateItem()
+
+                        if (visibleItems.isEmpty() && !state.isLoading) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                EmptyFolderCard(
+                                    hasSearchOrTypeFilter = state.searchQuery.isNotBlank() || state.itemFilter != BrowserItemFilter.ALL,
+                                    rawItemCount = state.rawItems.size,
+                                    btFilterActive = state.settings.filterNonVideoFiles,
+                                    onResetSearchAndFilter = {
+                                        onSearchQueryChange("")
+                                        onItemFilterChange(BrowserItemFilter.ALL)
+                                    },
+                                    onDisableBtFilter = { onToggleFilterNonVideo(false) }
                                 )
                             }
-                        }
-                    }
-
-                    if (state.hasMore) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 12.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (state.isLoadingMore) {
-                                    CircularProgressIndicator(modifier = Modifier.size(28.dp), color = SkyAccent)
+                        } else {
+                            items(visibleItems, key = { it.id }) { item ->
+                                if (gridCols == 1) {
+                                    if (item.isDirectory) {
+                                        FolderListRow(
+                                            folder = item,
+                                            singleMainVideo = state.folderCoverMap[item.id],
+                                            onOpenFolder = { onOpenFolder(item) },
+                                            onQuickPlayVideo = onPlayVideo,
+                                            modifier = Modifier.animateItem()
+                                        )
+                                    } else {
+                                        VideoListRow(
+                                            item = item,
+                                            onClick = { onPlayVideo(item) },
+                                            modifier = Modifier.animateItem()
+                                        )
+                                    }
                                 } else {
-                                    LiquidGlassPill(
-                                        label = "加载更多",
-                                        selected = false,
-                                        onClick = { viewModel.loadMore() }
-                                    )
+                                    if (item.isDirectory) {
+                                        FolderCard(
+                                            folder = item,
+                                            singleMainVideo = state.folderCoverMap[item.id],
+                                            compact = gridCols == 3,
+                                            onOpenFolder = { onOpenFolder(item) },
+                                            onQuickPlayVideo = onPlayVideo,
+                                            modifier = Modifier.animateItem()
+                                        )
+                                    } else {
+                                        VideoCoverCard(
+                                            item = item,
+                                            compact = gridCols == 3,
+                                            onClick = { onPlayVideo(item) },
+                                            modifier = Modifier.animateItem()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (state.hasMore) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (state.isLoadingMore) {
+                                        CircularProgressIndicator(modifier = Modifier.size(28.dp), color = SkyAccent)
+                                    } else {
+                                        LiquidGlassPill(
+                                            label = "加载更多",
+                                            selected = false,
+                                            minHeight = 40.dp,
+                                            onClick = onLoadMore
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+
+        AnimatedVisibility(
+            visible = state.toastMessage != null,
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut() + slideOutVertically { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 22.dp)
+        ) {
+            LiquidGlassToast(
+                message = state.toastMessage.orEmpty(),
+                icon = Icons.Default.CheckCircle,
+                accentColor = EmeraldOk
+            )
         }
     }
 
@@ -513,13 +823,16 @@ fun BrowserScreen(
             credential = credential,
             settings = state.settings,
             updateState = updateState,
+            coverCacheCount = state.coverCacheCount,
+            coverCacheBytes = state.coverCacheBytes,
             onDismiss = { showSettingsSheet = false },
-            onToggleFilterNonVideo = viewModel::updateFilterNonVideo,
-            onSelectMinSizeMb = viewModel::updateMinVideoSizeMb,
-            onToggleFolderImageCover = viewModel::updateUseFolderImageCover,
-            onTogglePreferOriginal = viewModel::updatePreferOriginal,
-            onSelectLongPressSpeed = viewModel::updateLongPressBoostSpeed,
-            onSelectSort = viewModel::updateSort,
+            onToggleFilterNonVideo = onToggleFilterNonVideo,
+            onSelectMinSizeMb = onSelectMinSizeMb,
+            onToggleFolderImageCover = onToggleFolderImageCover,
+            onTogglePreferOriginal = onTogglePreferOriginal,
+            onSelectLongPressSpeed = onSelectLongPressSpeed,
+            onSelectViewMode = onSetViewMode,
+            onSelectSort = onSelectSort,
             onCheckForUpdate = {
                 if (updateState.latestRelease != null) {
                     showSettingsSheet = false
@@ -527,12 +840,12 @@ fun BrowserScreen(
                 onCheckForUpdate()
             },
             onClearCoverCache = {
-                viewModel.clearCoverCache()
+                onClearCoverCache()
                 showSettingsSheet = false
             },
             onLogout = {
                 showSettingsSheet = false
-                viewModel.logout(onRequireLogin)
+                onLogout()
             }
         )
     }
@@ -541,9 +854,120 @@ fun BrowserScreen(
         RiskControlWebDialog(
             verifyUrl = url,
             credential = credential,
-            onDismiss = viewModel::dismissRiskControl,
-            onVerifiedRetry = viewModel::retryAfterRiskControl
+            onDismiss = onDismissRiskControl,
+            onVerifiedRetry = onRetryRiskControl
         )
+    }
+}
+
+@Composable
+private fun QuickFilterSortBar(
+    activeFilter: BrowserItemFilter,
+    sortOrder: FileSortOrder,
+    sortAscending: Boolean,
+    filterNonVideoActive: Boolean,
+    minVideoSizeMb: Int,
+    onSelectFilter: (BrowserItemFilter) -> Unit,
+    onToggleSortDirection: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    LazyRow(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        items(BrowserItemFilter.entries) { filter ->
+            LiquidGlassPill(
+                label = filter.label,
+                selected = activeFilter == filter,
+                minHeight = 32.dp,
+                onClick = { onSelectFilter(filter) },
+                modifier = Modifier.testTag("filter_chip_${filter.name.lowercase()}")
+            )
+        }
+
+        item {
+            LiquidGlassPill(
+                label = sortOrder.label,
+                selected = false,
+                trailingIcon = if (sortAscending) Icons.Default.ArrowUpward else Icons.Default.ArrowDownward,
+                minHeight = 32.dp,
+                onClick = onToggleSortDirection,
+                modifier = Modifier.testTag("btn_quick_sort_dir")
+            )
+        }
+
+        if (filterNonVideoActive && minVideoSizeMb > 0) {
+            item {
+                LiquidGlassPill(
+                    label = "过滤 ≥${minVideoSizeMb}MB",
+                    selected = false,
+                    icon = Icons.Default.Tune,
+                    accentColor = VipAmber,
+                    minHeight = 32.dp,
+                    onClick = onOpenSettings
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyFolderCard(
+    hasSearchOrTypeFilter: Boolean,
+    rawItemCount: Int,
+    btFilterActive: Boolean,
+    onResetSearchAndFilter: () -> Unit,
+    onDisableBtFilter: () -> Unit
+) {
+    LiquidGlassSurface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 20.dp),
+        shape = RoundedCornerShape(22.dp),
+        tintColor = GlassFillDark
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 32.dp, horizontal = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = if (hasSearchOrTypeFilter) Icons.Default.Search else Icons.Default.Movie,
+                contentDescription = null,
+                tint = TextSecondary,
+                modifier = Modifier.size(42.dp)
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = when {
+                    hasSearchOrTypeFilter -> "当前筛选条件下没有匹配内容"
+                    rawItemCount > 0 -> "当前目录有 $rawItemCount 项已被 BT 过滤规则隐藏"
+                    else -> "此文件夹为空"
+                },
+                color = TextSecondary,
+                style = MaterialTheme.typography.bodyMedium
+            )
+            if (hasSearchOrTypeFilter) {
+                Spacer(modifier = Modifier.height(12.dp))
+                LiquidGlassPill(
+                    label = "清除筛选条件",
+                    selected = true,
+                    onClick = onResetSearchAndFilter
+                )
+            } else if (rawItemCount > 0 && btFilterActive) {
+                Spacer(modifier = Modifier.height(12.dp))
+                LiquidGlassPill(
+                    label = "显示全部文件",
+                    selected = true,
+                    onClick = onDisableBtFilter
+                )
+            }
+        }
     }
 }
 
@@ -552,10 +976,19 @@ private fun BreadcrumbBar(
     breadcrumbs: List<BreadcrumbEntry>,
     onClick: (Int) -> Unit
 ) {
+    val listState = rememberLazyListState()
+    LaunchedEffect(breadcrumbs.size) {
+        if (breadcrumbs.isNotEmpty()) {
+            listState.animateScrollToItem(breadcrumbs.lastIndex)
+        }
+    }
+
     LazyRow(
+        state = listState,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 2.dp),
+            .padding(vertical = 2.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
@@ -564,22 +997,30 @@ private fun BreadcrumbBar(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(if (isLast) SkyAccent.copy(alpha = 0.22f) else GlassFillSubtle)
-                        .border(
-                            width = 1.dp,
-                            color = if (isLast) SkyAccent.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.12f),
-                            shape = RoundedCornerShape(50)
-                        )
-                        .clickable(enabled = !isLast) { onClick(idx) }
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .heightIn(min = 42.dp)
+                        .clickable(enabled = !isLast) { onClick(idx) },
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = entry.name,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (isLast) IceCyan else TextSecondary,
-                        fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(if (isLast) SkyAccent.copy(alpha = 0.22f) else GlassFillSubtle)
+                            .border(
+                                width = 1.dp,
+                                color = if (isLast) SkyAccent.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(50)
+                            )
+                            .padding(horizontal = 11.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = entry.name,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isLast) IceCyan else TextSecondary,
+                            fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
                 }
                 if (!isLast) {
                     Icon(
@@ -597,12 +1038,13 @@ private fun BreadcrumbBar(
 @Composable
 private fun RecentHistorySection(
     history: List<PlaybackHistoryEntity>,
-    onPlayHistory: (PlaybackHistoryEntity) -> Unit
+    onPlayHistory: (PlaybackHistoryEntity) -> Unit,
+    onRemoveHistory: (String) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = 4.dp, bottom = 10.dp, top = 2.dp)
+            modifier = Modifier.padding(start = 4.dp, bottom = 8.dp, top = 2.dp)
         ) {
             Icon(
                 imageVector = Icons.Default.History,
@@ -619,8 +1061,13 @@ private fun RecentHistorySection(
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(history.take(10), key = { it.pickCode }) { entry ->
+                val progress = if (entry.durationMs > 0L) {
+                    (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+                val pct = (progress * 100).toInt()
+
                 LiquidGlassSurface(
-                    modifier = Modifier.width(224.dp),
+                    modifier = Modifier.width(228.dp),
                     shape = RoundedCornerShape(18.dp),
                     tintColor = GlassFillDark,
                     onClick = { onPlayHistory(entry) }
@@ -654,26 +1101,63 @@ private fun RecentHistorySection(
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(34.dp)
+                                    .height(42.dp)
                                     .align(Alignment.BottomCenter)
                                     .background(
-                                        Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f)))
+                                        Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.80f)))
                                     )
                             )
+
+                            // Comfortable thumb-sized remove target top-right
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(40.dp)
+                                    .clickable { onRemoveHistory(entry.pickCode) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .background(GlassFillHud)
+                                        .border(0.75.dp, Color.White.copy(alpha = 0.24f), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "移除观看记录",
+                                        tint = TextSecondary,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+
+                            // Resume percentage bottom-left
                             Text(
-                                text = BtFolderProcessor.formatTimeMs(entry.positionMs),
+                                text = if (pct > 0) "已看 $pct%" else "续播",
+                                color = IceCyan,
+                                style = MicroBadgeTextStyle,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(start = 8.dp, bottom = 8.dp)
+                            )
+
+                            // Explicit resume position pill bottom-right (distinct from total duration below)
+                            Text(
+                                text = "续播 ${BtFolderProcessor.formatTimeMs(entry.positionMs)}",
                                 color = Color.White,
                                 style = MicroBadgeTextStyle,
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)
-                                    .padding(7.dp)
+                                    .padding(end = 8.dp, bottom = 7.dp)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(GlassFillHud)
                                     .border(0.75.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(6.dp))
                                     .padding(horizontal = 6.dp, vertical = 3.dp)
                             )
                             if (entry.durationMs > 0L) {
-                                val progress = (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0f, 1f)
                                 LinearProgressIndicator(
                                     progress = { progress },
                                     modifier = Modifier
@@ -692,6 +1176,7 @@ private fun RecentHistorySection(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
                             color = TextPrimary,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
                         )
@@ -707,13 +1192,14 @@ private fun RecentHistorySection(
 private fun FolderCard(
     folder: CloudItem,
     singleMainVideo: CloudItem?,
+    compact: Boolean,
     onOpenFolder: () -> Unit,
     onQuickPlayVideo: (CloudItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
     LiquidGlassSurface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         tintColor = GlassFillDark,
         onClick = onOpenFolder
     ) {
@@ -722,7 +1208,7 @@ private fun FolderCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f)
-                    .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
+                    .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                     .background(Color(0x28050A14)),
                 contentAlignment = Alignment.Center
             ) {
@@ -741,31 +1227,31 @@ private fun FolderCard(
                             .fillMaxSize()
                             .background(
                                 Brush.verticalGradient(
-                                    listOf(Color.Black.copy(alpha = 0.12f), Color.Black.copy(alpha = 0.58f))
+                                    listOf(Color.Black.copy(alpha = 0.12f), Color.Black.copy(alpha = 0.62f))
                                 )
                             )
                     )
-                    // Liquid Glass 1-tap Play Orb for single-video BT folder
                     LiquidGlassIconButton(
                         icon = Icons.Default.PlayArrow,
                         contentDescription = "一键播放",
                         onClick = { onQuickPlayVideo(singleMainVideo) },
-                        size = 36.dp,
-                        iconSize = 20.dp,
+                        size = if (compact) 32.dp else 36.dp,
+                        touchTargetSize = 40.dp,
+                        iconSize = if (compact) 17.dp else 20.dp,
                         tint = Color.White,
                         active = true,
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(8.dp)
+                            .padding(6.dp)
                     )
                     Text(
-                        text = "文件夹",
+                        text = "BT 目录",
                         color = Color.White,
                         style = MicroBadgeTextStyle,
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier
                             .align(Alignment.TopStart)
-                            .padding(7.dp)
+                            .padding(6.dp)
                             .clip(RoundedCornerShape(6.dp))
                             .background(GlassFillHud)
                             .border(0.75.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(6.dp))
@@ -774,7 +1260,7 @@ private fun FolderCard(
                 } else {
                     Box(
                         modifier = Modifier
-                            .size(52.dp)
+                            .size(if (compact) 42.dp else 50.dp)
                             .clip(CircleShape)
                             .background(VipAmber.copy(alpha = 0.14f))
                             .border(1.dp, VipAmber.copy(alpha = 0.35f), CircleShape),
@@ -784,31 +1270,39 @@ private fun FolderCard(
                             imageVector = Icons.Default.Folder,
                             contentDescription = null,
                             tint = VipAmber,
-                            modifier = Modifier.size(30.dp)
+                            modifier = Modifier.size(if (compact) 24.dp else 28.dp)
                         )
                     }
                 }
             }
-            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)) {
+            Column(
+                modifier = Modifier.padding(
+                    horizontal = if (compact) 8.dp else 10.dp,
+                    vertical = if (compact) 7.dp else 9.dp
+                )
+            ) {
                 Text(
-                    text = folder.name,
+                    text = BtFolderProcessor.formatDisplayTitle(folder.name),
+                    minLines = 2,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall,
+                    fontSize = if (compact) 11.sp else 12.sp,
                     fontWeight = FontWeight.Medium,
                     color = TextPrimary,
-                    lineHeight = 16.sp
+                    lineHeight = if (compact) 15.sp else 16.sp
                 )
-                if (singleMainVideo != null) {
-                    Text(
-                        text = BtFolderProcessor.formatFileSize(singleMainVideo.sizeBytes),
-                        style = MaterialTheme.typography.labelSmall.merge(
-                            TextStyle(fontFeatureSettings = "tnum")
-                        ),
-                        color = IceCyan,
-                        modifier = Modifier.padding(top = 3.dp)
-                    )
-                }
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = singleMainVideo?.let {
+                        "单影片 · ${BtFolderProcessor.formatFileSize(it.sizeBytes)}"
+                    } ?: "文件夹",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelSmall.merge(TextStyle(fontFeatureSettings = "tnum")),
+                    fontSize = 10.sp,
+                    color = if (singleMainVideo != null) IceCyan else TextTertiary
+                )
             }
         }
     }
@@ -817,12 +1311,13 @@ private fun FolderCard(
 @Composable
 private fun VideoCoverCard(
     item: CloudItem,
+    compact: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LiquidGlassSurface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(16.dp),
         tintColor = GlassFillDark,
         onClick = onClick
     ) {
@@ -831,7 +1326,7 @@ private fun VideoCoverCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f)
-                    .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
+                    .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                     .background(Color(0xFF0A101B))
             ) {
                 val coverModel: Any? = item.localCoverPath?.let { File(it) }
@@ -850,7 +1345,7 @@ private fun VideoCoverCard(
                         contentDescription = null,
                         tint = TextSecondary.copy(alpha = 0.45f),
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(if (compact) 28.dp else 34.dp)
                             .align(Alignment.Center)
                     )
                 }
@@ -861,7 +1356,7 @@ private fun VideoCoverCard(
                         .height(38.dp)
                         .align(Alignment.BottomCenter)
                         .background(
-                            Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f)))
+                            Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.80f)))
                         )
                 )
 
@@ -875,7 +1370,7 @@ private fun VideoCoverCard(
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .align(Alignment.TopStart)
-                            .padding(7.dp)
+                            .padding(6.dp)
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (isPremium) VipAmber else GlassFillHud)
                             .border(
@@ -884,19 +1379,6 @@ private fun VideoCoverCard(
                                 RoundedCornerShape(6.dp)
                             )
                             .padding(horizontal = 6.dp, vertical = 3.dp)
-                    )
-                }
-
-                // Bottom-left size badge (tabular)
-                val sizeLabel = BtFolderProcessor.formatFileSize(item.sizeBytes)
-                if (sizeLabel.isNotBlank()) {
-                    Text(
-                        text = sizeLabel,
-                        color = Color.White.copy(alpha = 0.94f),
-                        style = MicroBadgeTextStyle,
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(horizontal = 7.dp, vertical = 7.dp)
                     )
                 }
 
@@ -910,11 +1392,11 @@ private fun VideoCoverCard(
                         style = MicroBadgeTextStyle,
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(horizontal = 7.dp, vertical = 6.dp)
+                            .padding(horizontal = 6.dp, vertical = 6.dp)
                             .clip(RoundedCornerShape(6.dp))
                             .background(GlassFillHud)
                             .border(0.75.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(6.dp))
-                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                            .padding(horizontal = 5.dp, vertical = 2.dp)
                     )
                 }
 
@@ -934,15 +1416,273 @@ private fun VideoCoverCard(
                 }
             }
 
-            Text(
-                text = item.name,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.bodySmall,
-                color = TextPrimary,
-                lineHeight = 16.sp,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
-            )
+            Column(
+                modifier = Modifier.padding(
+                    horizontal = if (compact) 8.dp else 10.dp,
+                    vertical = if (compact) 7.dp else 9.dp
+                )
+            ) {
+                Text(
+                    text = BtFolderProcessor.formatDisplayTitle(item.name),
+                    minLines = 2,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontSize = if (compact) 11.sp else 12.sp,
+                    color = TextPrimary,
+                    lineHeight = if (compact) 15.sp else 16.sp
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                val sizeLabel = BtFolderProcessor.formatFileSize(item.sizeBytes)
+                val watchedPct = (item.playbackProgressFraction * 100).toInt()
+                val metaLine = buildList {
+                    if (sizeLabel.isNotBlank()) add(sizeLabel)
+                    if (watchedPct >= 95) add("已看完")
+                    else if (watchedPct >= 2) add("已看 $watchedPct%")
+                }.joinToString(" · ").ifBlank { "视频" }
+                Text(
+                    text = metaLine,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelSmall.merge(TextStyle(fontFeatureSettings = "tnum")),
+                    fontSize = 10.sp,
+                    color = if (watchedPct >= 2) IceCyan else TextSecondary
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Rich 1-column detail cinema row for BT folders — keeps long release titles readable.
+ */
+@Composable
+private fun FolderListRow(
+    folder: CloudItem,
+    singleMainVideo: CloudItem?,
+    onOpenFolder: () -> Unit,
+    onQuickPlayVideo: (CloudItem) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LiquidGlassSurface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        tintColor = GlassFillDark,
+        onClick = onOpenFolder
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(124.dp)
+                    .aspectRatio(16f / 9f)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(Color(0x33050A14)),
+                contentAlignment = Alignment.Center
+            ) {
+                val coverModel: Any? = singleMainVideo?.let { v ->
+                    v.localCoverPath?.let { File(it) } ?: v.thumbUrl.takeIf { it.isNotBlank() }
+                }
+                if (coverModel != null) {
+                    AsyncImage(
+                        model = coverModel,
+                        contentDescription = folder.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(VipAmber.copy(alpha = 0.14f))
+                            .border(1.dp, VipAmber.copy(alpha = 0.35f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Folder,
+                            contentDescription = null,
+                            tint = VipAmber,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = BtFolderProcessor.formatDisplayTitle(folder.name),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = TextPrimary,
+                    lineHeight = 19.sp
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = singleMainVideo?.let {
+                        "单视频 BT 目录 · ${BtFolderProcessor.formatFileSize(it.sizeBytes)}"
+                    } ?: "云端文件夹",
+                    style = MaterialTheme.typography.labelSmall.merge(TextStyle(fontFeatureSettings = "tnum")),
+                    color = if (singleMainVideo != null) IceCyan else TextSecondary
+                )
+            }
+            if (singleMainVideo != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                LiquidGlassIconButton(
+                    icon = Icons.Default.PlayArrow,
+                    contentDescription = "一键播放",
+                    onClick = { onQuickPlayVideo(singleMainVideo) },
+                    active = true,
+                    size = 38.dp,
+                    touchTargetSize = 44.dp,
+                    iconSize = 20.dp
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Default.ChevronRight,
+                    contentDescription = null,
+                    tint = TextTertiary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Rich 1-column detail cinema row for long BT video filenames, showing full metadata cleanly.
+ */
+@Composable
+private fun VideoListRow(
+    item: CloudItem,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LiquidGlassSurface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        tintColor = GlassFillDark,
+        onClick = onClick
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(124.dp)
+                    .aspectRatio(16f / 9f)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(Color(0xFF0A101B))
+            ) {
+                val coverModel: Any? = item.localCoverPath?.let { File(it) }
+                    ?: item.thumbUrl.takeIf { it.isNotBlank() }
+
+                if (coverModel != null) {
+                    AsyncImage(
+                        model = coverModel,
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Movie,
+                        contentDescription = null,
+                        tint = TextSecondary.copy(alpha = 0.45f),
+                        modifier = Modifier
+                            .size(28.dp)
+                            .align(Alignment.Center)
+                    )
+                }
+
+                val durationLabel = BtFolderProcessor.formatDurationSeconds(item.durationSeconds)
+                if (durationLabel.isNotBlank()) {
+                    Text(
+                        text = durationLabel,
+                        color = Color.White,
+                        style = MicroBadgeTextStyle,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(5.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(GlassFillHud)
+                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                    )
+                }
+
+                val progress = item.playbackProgressFraction
+                if (progress > 0.01f) {
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .align(Alignment.BottomCenter),
+                        color = SkyAccent,
+                        trackColor = Color.White.copy(alpha = 0.22f),
+                        gapSize = 0.dp,
+                        drawStopIndicator = {}
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = BtFolderProcessor.formatDisplayTitle(item.name),
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = TextPrimary,
+                    lineHeight = 17.sp
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    item.definitionBadge?.let { badge ->
+                        val isPremium = badge == "4K" || badge == "原画"
+                        Text(
+                            text = badge,
+                            color = if (isPremium) Color(0xFF1F1200) else Color.White,
+                            style = MicroBadgeTextStyle,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(if (isPremium) VipAmber else GlassFillSubtle)
+                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
+                    val sizeLabel = BtFolderProcessor.formatFileSize(item.sizeBytes)
+                    if (sizeLabel.isNotBlank()) {
+                        Text(
+                            text = sizeLabel,
+                            style = MaterialTheme.typography.labelSmall.merge(TextStyle(fontFeatureSettings = "tnum")),
+                            color = TextSecondary
+                        )
+                    }
+                    val watchedPct = (item.playbackProgressFraction * 100).toInt()
+                    if (watchedPct >= 2) {
+                        Text(
+                            text = if (watchedPct >= 95) "· 已看完" else "· 已看 $watchedPct%",
+                            style = MaterialTheme.typography.labelSmall.merge(TextStyle(fontFeatureSettings = "tnum")),
+                            color = IceCyan
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -953,23 +1693,35 @@ private fun BrowserSettingsSheet(
     credential: Pan115Credential,
     settings: UserSettings,
     updateState: UpdateUiState,
+    coverCacheCount: Int,
+    coverCacheBytes: Long,
     onDismiss: () -> Unit,
     onToggleFilterNonVideo: (Boolean) -> Unit,
     onSelectMinSizeMb: (Int) -> Unit,
     onToggleFolderImageCover: (Boolean) -> Unit,
     onTogglePreferOriginal: (Boolean) -> Unit,
     onSelectLongPressSpeed: (Float) -> Unit,
+    onSelectViewMode: (Int) -> Unit,
     onSelectSort: (FileSortOrder, Boolean) -> Unit,
     onCheckForUpdate: () -> Unit,
     onClearCoverCache: () -> Unit,
     onLogout: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var confirmLogoutPending by remember { mutableStateOf(false) }
+
+    LaunchedEffect(confirmLogoutPending) {
+        if (confirmLogoutPending) {
+            delay(4000L)
+            confirmLogoutPending = false
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = Color(0xFF0B1322),
-        scrimColor = Color.Black.copy(alpha = 0.68f),
+        containerColor = Color(0xFF0A1221),
+        scrimColor = Color.Black.copy(alpha = 0.70f),
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         dragHandle = {
             Column(
@@ -997,148 +1749,280 @@ private fun BrowserSettingsSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 4.dp)
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp)
         ) {
-            Text(
-                text = "账号与 BT 浏览设置",
-                style = MaterialTheme.typography.titleMedium,
-                color = TextPrimary
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "当前账号：${credential.userName.ifBlank { credential.uid.substringBefore('_') }}  ·  ${if (credential.isVip) "115 会员" else "普通账号"}（${credential.loginApp}）",
-                style = MaterialTheme.typography.bodySmall,
-                color = VipAmber
-            )
-
-            Spacer(modifier = Modifier.height(14.dp))
-            HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
-            Spacer(modifier = Modifier.height(10.dp))
-
-            SettingSwitchRow(
-                title = "过滤 BT 杂文件与 Sample 小片",
-                subtitle = "隐藏 .txt/.nfo/图片 和小于阈值的宣传片段",
-                checked = settings.filterNonVideoFiles,
-                onCheckedChange = onToggleFilterNonVideo
-            )
-
-            AnimatedVisibility(
-                visible = settings.filterNonVideoFiles,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut()
+            // 1. Account Card
+            LiquidGlassSurface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                tintColor = GlassFillElevated,
+                highlightIntensity = 1.0f
             ) {
-                Column(modifier = Modifier.padding(top = 6.dp, bottom = 10.dp)) {
-                    Text(
-                        text = "最小视频体积阈值",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = TextSecondary,
-                        modifier = Modifier.padding(bottom = 8.dp)
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        listOf(0, 20, 50, 100, 200).forEach { mb ->
-                            LiquidGlassPill(
-                                label = if (mb == 0) "不限" else "${mb}MB",
-                                selected = settings.minVideoSizeMb == mb,
-                                onClick = { onSelectMinSizeMb(mb) }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val displayName = credential.userName.ifBlank { credential.uid.substringBefore('_').ifBlank { "115 用户" } }
+                    val slotDisplayName = LoginApp.fromApiValue(credential.loginApp).displayName
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.linearGradient(
+                                    listOf(SkyAccent.copy(alpha = 0.35f), VipAmber.copy(alpha = 0.25f))
+                                )
                             )
+                            .border(1.dp, Color.White.copy(alpha = 0.3f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = displayName.take(1).uppercase(),
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = displayName,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (credential.isVip) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "115 会员",
+                                    style = MicroBadgeTextStyle,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF1F1200),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(VipAmber)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
                         }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "终端槽位：$slotDisplayName",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
                     }
                 }
             }
 
-            SettingSwitchRow(
-                title = "同目录 BT 海报作为兜底封面",
-                subtitle = "视频无缩略图时自动使用文件夹内的 poster/cover 大图",
-                checked = settings.useFolderImageAsCover,
-                onCheckedChange = onToggleFolderImageCover
-            )
+            // 2. BT Filter Section Card
+            SettingsSectionCard(title = "BT 智能过滤与封面") {
+                SettingSwitchRow(
+                    title = "过滤 BT 杂文件与 Sample 小片",
+                    subtitle = "隐藏 .txt/.nfo/图片 及小于阈值的宣传片段",
+                    checked = settings.filterNonVideoFiles,
+                    onCheckedChange = onToggleFilterNonVideo
+                )
 
-            SettingSwitchRow(
-                title = "默认优先原画直链播放",
-                subtitle = "关闭则默认优先播放 115 云端转码 m3u8（更省流量）",
-                checked = settings.preferOriginalQuality,
-                onCheckedChange = onTogglePreferOriginal
-            )
-
-            Text(
-                text = "长按画面加速默认倍速",
-                style = MaterialTheme.typography.labelMedium,
-                color = TextSecondary,
-                modifier = Modifier.padding(top = 12.dp, bottom = 8.dp)
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(2.0f, 3.0f, 4.0f).forEach { spd ->
-                    LiquidGlassPill(
-                        label = BoostSpeedHelper.formatSpeed(spd),
-                        selected = settings.longPressBoostSpeed == spd,
-                        accentColor = VipAmber,
-                        onClick = { onSelectLongPressSpeed(spd) }
-                    )
+                AnimatedVisibility(
+                    visible = settings.filterNonVideoFiles,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Column(modifier = Modifier.padding(top = 6.dp, bottom = 8.dp)) {
+                        Text(
+                            text = "最小视频体积阈值",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextSecondary,
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(0, 20, 50, 100, 200).forEach { mb ->
+                                LiquidGlassPill(
+                                    label = if (mb == 0) "不限" else "${mb}MB",
+                                    selected = settings.minVideoSizeMb == mb,
+                                    minHeight = 34.dp,
+                                    horizontalPadding = 6.dp,
+                                    onClick = { onSelectMinSizeMb(mb) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
                 }
-            }
 
-            Spacer(modifier = Modifier.height(14.dp))
-            Text(
-                text = "目录排序方式",
-                style = MaterialTheme.typography.labelMedium,
-                color = TextSecondary
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FileSortOrder.entries.forEach { order ->
-                    LiquidGlassPill(
-                        label = order.label,
-                        selected = settings.sortOrder == order,
-                        onClick = { onSelectSort(order, settings.sortAscending) }
-                    )
-                }
-            }
+                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
 
-            Spacer(modifier = Modifier.height(16.dp))
-            HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
-            Spacer(modifier = Modifier.height(14.dp))
-
-            // In-App Update Check Row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(
-                        text = "应用版本 v${updateState.currentVersion}",
-                        style = MaterialTheme.typography.bodyMedium.merge(TextStyle(fontFeatureSettings = "tnum")),
-                        fontWeight = FontWeight.Medium,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = updateState.statusSummary ?: "点击检查 GitHub 最新 Release",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (updateState.latestRelease != null) IceCyan else TextSecondary,
-                        modifier = Modifier.testTag("update_status_summary")
-                    )
-                }
-                LiquidGlassPill(
-                    label = when {
-                        updateState.isChecking -> "检查中..."
-                        updateState.latestRelease != null -> "更新 ${updateState.latestRelease.tagName}"
-                        else -> "检查更新"
-                    },
-                    selected = updateState.latestRelease != null,
-                    icon = Icons.Default.SystemUpdate,
-                    minHeight = 38.dp,
-                    onClick = onCheckForUpdate,
-                    modifier = Modifier.testTag("btn_check_update")
+                SettingSwitchRow(
+                    title = "同目录 BT 海报作为兜底封面",
+                    subtitle = "视频无缩略图时自动使用目录内的 poster/cover 大图",
+                    checked = settings.useFolderImageAsCover,
+                    onCheckedChange = onToggleFolderImageCover
                 )
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
-            HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
-            Spacer(modifier = Modifier.height(14.dp))
+            // 3. Playback & Display Section Card
+            SettingsSectionCard(title = "播放与视图偏好") {
+                SettingSwitchRow(
+                    title = "默认优先原画直链播放",
+                    subtitle = "关闭则优先播放 115 云端转码 m3u8（更省流量）",
+                    checked = settings.preferOriginalQuality,
+                    onCheckedChange = onTogglePreferOriginal
+                )
 
+                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Text(
+                    text = "列表视图模式",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextSecondary
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(
+                        1 to "详情列表",
+                        2 to "双列网格",
+                        3 to "三列紧凑"
+                    ).forEach { (cols, label) ->
+                        LiquidGlassPill(
+                            label = label,
+                            selected = settings.gridColumns == cols,
+                            minHeight = 36.dp,
+                            onClick = { onSelectViewMode(cols) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = "长按画面加速默认倍速",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextSecondary
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(2.0f, 3.0f, 4.0f).forEach { spd ->
+                        LiquidGlassPill(
+                            label = BoostSpeedHelper.formatSpeed(spd),
+                            selected = settings.longPressBoostSpeed == spd,
+                            accentColor = VipAmber,
+                            minHeight = 36.dp,
+                            onClick = { onSelectLongPressSpeed(spd) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "目录排序方式",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSecondary
+                    )
+                    LiquidGlassPill(
+                        label = if (settings.sortAscending) "升序" else "降序",
+                        selected = true,
+                        trailingIcon = if (settings.sortAscending) Icons.Default.ArrowUpward else Icons.Default.ArrowDownward,
+                        minHeight = 30.dp,
+                        onClick = { onSelectSort(settings.sortOrder, !settings.sortAscending) },
+                        modifier = Modifier.testTag("btn_settings_sort_dir")
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FileSortOrder.entries.forEach { order ->
+                        LiquidGlassPill(
+                            label = order.label,
+                            selected = settings.sortOrder == order,
+                            minHeight = 36.dp,
+                            onClick = { onSelectSort(order, settings.sortAscending) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            // 4. Storage & App Update Section Card
+            SettingsSectionCard(title = "缓存与版本") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 12.dp)
+                    ) {
+                        Text(
+                            text = "应用版本 v${updateState.currentVersion}",
+                            style = MaterialTheme.typography.bodyMedium.merge(TextStyle(fontFeatureSettings = "tnum")),
+                            fontWeight = FontWeight.Medium,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = updateState.statusSummary ?: "点击检查 GitHub 最新 Release",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (updateState.latestRelease != null) IceCyan else TextSecondary,
+                            modifier = Modifier.testTag("update_status_summary")
+                        )
+                    }
+                    LiquidGlassPill(
+                        label = when {
+                            updateState.isChecking -> "检查中..."
+                            updateState.latestRelease != null -> "更新 ${updateState.latestRelease.tagName}"
+                            else -> "检查更新"
+                        },
+                        selected = updateState.latestRelease != null,
+                        icon = Icons.Default.SystemUpdate,
+                        minHeight = 38.dp,
+                        onClick = onCheckForUpdate,
+                        modifier = Modifier.testTag("btn_check_update")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                Spacer(modifier = Modifier.height(10.dp))
+
+                val cacheSizeText = if (coverCacheCount > 0) {
+                    val sizeFmt = BtFolderProcessor.formatFileSize(coverCacheBytes).ifBlank { "<1 MB" }
+                    "本地已缓存 $coverCacheCount 张封面（$sizeFmt）"
+                } else {
+                    "当前暂无本地封面缓存"
+                }
+                Text(
+                    text = cacheSizeText,
+                    style = MaterialTheme.typography.bodySmall.merge(TextStyle(fontFeatureSettings = "tnum")),
+                    color = TextSecondary
+                )
+            }
+
+            // Footer Actions with 2-step Logout Confirmation
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1152,17 +2036,49 @@ private fun BrowserSettingsSheet(
                     modifier = Modifier.weight(1f)
                 )
                 LiquidGlassPill(
-                    label = "退出登录",
-                    selected = false,
+                    label = if (confirmLogoutPending) "再次点击确认退出" else "退出登录",
+                    selected = confirmLogoutPending,
                     destructive = true,
                     icon = Icons.AutoMirrored.Filled.Logout,
                     minHeight = 44.dp,
-                    onClick = onLogout,
-                    modifier = Modifier.weight(1f)
+                    onClick = {
+                        if (confirmLogoutPending) {
+                            onLogout()
+                        } else {
+                            confirmLogoutPending = true
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("btn_settings_logout")
                 )
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingsSectionCard(
+    title: String,
+    content: @Composable () -> Unit
+) {
+    LiquidGlassSurface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        tintColor = GlassFillDark,
+        highlightIntensity = 0.85f
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                color = IceCyan,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(bottom = 4.dp)
+            )
+            content()
         }
     }
 }
@@ -1174,20 +2090,44 @@ private fun SettingSwitchRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp),
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(
+                role = Role.Switch,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onCheckedChange(!checked)
+            }
+            .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(text = title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = TextPrimary)
-            Text(text = subtitle, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = TextPrimary
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
         }
         LiquidGlassSwitch(
             checked = checked,
-            onCheckedChange = onCheckedChange
+            onCheckedChange = null
         )
     }
 }

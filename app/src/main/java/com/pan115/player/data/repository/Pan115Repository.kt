@@ -299,6 +299,12 @@ class Pan115Repository(
         database.playbackHistoryDao().upsert(entry)
     }
 
+    suspend fun deletePlaybackHistory(pickCode: String) {
+        database.playbackHistoryDao().delete(pickCode)
+    }
+
+    fun getCoverCacheStats(): Pair<Int, Long> = coverCache.getCacheStats()
+
     fun clearCoverCache() {
         coverCache.clearCache()
     }

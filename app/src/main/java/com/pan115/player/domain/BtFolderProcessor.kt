@@ -130,4 +130,20 @@ object BtFolderProcessor {
         val totalSec = (ms.coerceAtLeast(0L) / 1000L)
         return formatDurationSeconds(totalSec).ifBlank { "00:00" }
     }
+
+    /**
+     * Inserts zero-width break opportunities after '.', '_', '-' so long dot-separated BT filenames
+     * wrap cleanly at token boundaries instead of splitting words mid-token (e.g., "UH" / "D").
+     */
+    fun formatDisplayTitle(rawName: String): String {
+        if (rawName.isEmpty()) return rawName
+        return buildString(rawName.length + 12) {
+            rawName.forEachIndexed { idx, ch ->
+                append(ch)
+                if ((ch == '.' || ch == '_' || ch == '-') && idx < rawName.lastIndex) {
+                    append('\u200B')
+                }
+            }
+        }
+    }
 }

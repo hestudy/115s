@@ -1,5 +1,6 @@
 package com.pan115.player.ui.update
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -55,7 +56,6 @@ import com.pan115.player.domain.BtFolderProcessor
 import com.pan115.player.ui.theme.DangerRed
 import com.pan115.player.ui.theme.EmeraldOk
 import com.pan115.player.ui.theme.GlassFillDark
-import com.pan115.player.ui.theme.GlassFillElevated
 import com.pan115.player.ui.theme.IceCyan
 import com.pan115.player.ui.theme.LiquidGlassPill
 import com.pan115.player.ui.theme.LiquidGlassSurface
@@ -78,6 +78,11 @@ fun LiquidUpdateDialogOverlay(
     val context = LocalContext.current
     val dialogState = uiState.dialogState
     val isVisible = dialogState != UpdateDialogState.Hidden
+    val dismissible = dialogState !is UpdateDialogState.Downloading && dialogState !is UpdateDialogState.Verifying
+
+    BackHandler(enabled = isVisible && dismissible) {
+        onDismiss()
+    }
 
     AnimatedVisibility(
         visible = isVisible,
@@ -93,7 +98,7 @@ fun LiquidUpdateDialogOverlay(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
                 ) {
-                    if (dialogState !is UpdateDialogState.Downloading && dialogState !is UpdateDialogState.Verifying) {
+                    if (dismissible) {
                         onDismiss()
                     }
                 },
@@ -376,6 +381,12 @@ private fun UpdateHeaderRow(
 @Composable
 private fun ReleaseNotesBox(release: AppReleaseInfo) {
     val sizeText = BtFolderProcessor.formatFileSize(release.apkSizeBytes)
+    val noteLines = remember(release.releaseNotes) {
+        formatReleaseNotesForDisplay(release.releaseNotes)
+            .lines()
+            .filter { it.isNotBlank() }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -392,14 +403,76 @@ private fun ReleaseNotesBox(release: AppReleaseInfo) {
             )
             Spacer(modifier = Modifier.height(6.dp))
         }
-        Text(
-            text = release.releaseNotes,
-            style = MaterialTheme.typography.bodySmall,
-            color = TextSecondary,
-            lineHeight = 18.sp,
+        Column(
             modifier = Modifier
+                .fillMaxWidth()
                 .heightIn(max = 160.dp)
-                .verticalScroll(rememberScrollState())
-        )
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            noteLines.forEach { line ->
+                val isBullet = line.startsWith("• ")
+                val body = if (isBullet) line.removePrefix("• ").trim() else line
+                if (isBullet) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = "•",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = IceCyan,
+                            modifier = Modifier.padding(end = 6.dp)
+                        )
+                        Text(
+                            text = body,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                            lineHeight = 19.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                } else {
+                    Text(
+                        text = body,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        lineHeight = 19.sp
+                    )
+                }
+            }
+        }
     }
+}
+
+/**
+ * Cleans raw GitHub Release Markdown (bold markers, heading hashes, verbose compare URLs)
+ * into concise, readable Chinese release bullets without orphan URL fragments.
+ */
+internal fun formatReleaseNotesForDisplay(raw: String): String {
+    val compareRegex = Regex("""https?://github\.com/[^/\s]+/[^/\s]+/compare/([^\s]+)""")
+    val lines = raw.lines()
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
+        .mapNotNull { line ->
+            val withoutMd = line
+                .replace(Regex("""^#{1,6}\s*"""), "")
+                .replace("**", "")
+                .replace("__", "")
+                .replace("`", "")
+                .replace(Regex("""^[-*]\s+"""), "• ")
+            if (withoutMd.equals("What's Changed", ignoreCase = true) ||
+                withoutMd.equals("Changelog", ignoreCase = true)
+            ) {
+                return@mapNotNull null
+            }
+            val compareMatch = compareRegex.find(withoutMd)
+            if (compareMatch != null) {
+                val range = compareMatch.groupValues[1].replace("...", " → ")
+                "• 完整版本变更：$range"
+            } else {
+                withoutMd
+            }
+        }
+    return lines.joinToString("\n").ifBlank { "包含体验优化与问题修复，建议更新体验最新版本。" }
 }

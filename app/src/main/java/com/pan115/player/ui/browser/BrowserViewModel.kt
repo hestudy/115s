@@ -27,11 +27,19 @@ data class BreadcrumbEntry(
     val name: String
 )
 
+enum class BrowserItemFilter(val label: String) {
+    ALL("全部"),
+    VIDEOS("仅视频"),
+    FOLDERS("文件夹")
+}
+
 data class BrowserUiState(
     val breadcrumbs: List<BreadcrumbEntry> = listOf(BreadcrumbEntry("0", "全部文件")),
     val rawItems: List<CloudItem> = emptyList(),
     val displayItems: List<CloudItem> = emptyList(),
     val folderCoverMap: Map<String, CloudItem> = emptyMap(),
+    val searchQuery: String = "",
+    val itemFilter: BrowserItemFilter = BrowserItemFilter.ALL,
     val isLoading: Boolean = false,
     val isLoadingMore: Boolean = false,
     val isPrefetchingFolderCovers: Boolean = false,
@@ -39,6 +47,9 @@ data class BrowserUiState(
     val hasMore: Boolean = false,
     val totalCount: Int = 0,
     val errorMessage: String? = null,
+    val toastMessage: String? = null,
+    val coverCacheCount: Int = 0,
+    val coverCacheBytes: Long = 0L,
     val riskControlUrl: String? = null,
     val authExpired: Boolean = false,
     val settings: UserSettings = UserSettings()
@@ -46,6 +57,20 @@ data class BrowserUiState(
     val currentCid: String get() = breadcrumbs.last().cid
     val currentTitle: String get() = breadcrumbs.last().name
     val isAtRoot: Boolean get() = breadcrumbs.size <= 1
+
+    val visibleItems: List<CloudItem>
+        get() {
+            val q = searchQuery.trim()
+            return displayItems.filter { item ->
+                val matchesType = when (itemFilter) {
+                    BrowserItemFilter.ALL -> true
+                    BrowserItemFilter.VIDEOS -> !item.isDirectory
+                    BrowserItemFilter.FOLDERS -> item.isDirectory
+                }
+                val matchesQuery = q.isEmpty() || item.name.contains(q, ignoreCase = true)
+                matchesType && matchesQuery
+            }
+        }
 }
 
 class BrowserViewModel(
@@ -67,6 +92,7 @@ class BrowserViewModel(
     private val coverDownloadSemaphore = Semaphore(2)
 
     init {
+        refreshCoverCacheStats()
         viewModelScope.launch {
             repository.settingsFlow.collect { newSettings ->
                 val prevOrder = _uiState.value.settings.sortOrder
@@ -89,7 +115,9 @@ class BrowserViewModel(
         if (!folder.isDirectory) return
         _uiState.update { state ->
             state.copy(
-                breadcrumbs = state.breadcrumbs + BreadcrumbEntry(folder.id, folder.name)
+                breadcrumbs = state.breadcrumbs + BreadcrumbEntry(folder.id, folder.name),
+                searchQuery = "",
+                itemFilter = BrowserItemFilter.ALL
             )
         }
         loadFolder(cid = folder.id, forceRemote = false)
@@ -99,7 +127,13 @@ class BrowserViewModel(
         val current = _uiState.value.breadcrumbs
         if (index !in current.indices || index == current.lastIndex) return
         val trimmed = current.subList(0, index + 1)
-        _uiState.update { it.copy(breadcrumbs = trimmed) }
+        _uiState.update {
+            it.copy(
+                breadcrumbs = trimmed,
+                searchQuery = "",
+                itemFilter = BrowserItemFilter.ALL
+            )
+        }
         loadFolder(cid = trimmed.last().cid, forceRemote = false)
     }
 
@@ -108,6 +142,30 @@ class BrowserViewModel(
         if (current.size <= 1) return false
         navigateToBreadcrumb(current.lastIndex - 1)
         return true
+    }
+
+    fun updateSearchQuery(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    fun updateItemFilter(filter: BrowserItemFilter) {
+        _uiState.update { it.copy(itemFilter = filter) }
+    }
+
+    fun consumeToast() {
+        _uiState.update { it.copy(toastMessage = null) }
+    }
+
+    fun refreshCoverCacheStats() {
+        val (count, bytes) = repository.getCoverCacheStats()
+        _uiState.update { it.copy(coverCacheCount = count, coverCacheBytes = bytes) }
+    }
+
+    fun removeHistoryItem(pickCode: String) {
+        viewModelScope.launch {
+            repository.deletePlaybackHistory(pickCode)
+            _uiState.update { it.copy(toastMessage = "已从继续观看移除") }
+        }
     }
 
     fun refreshCurrentFolder() {
@@ -255,6 +313,7 @@ class BrowserViewModel(
                                     displayItems = BtFolderProcessor.processFolderItems(updatedRaw, state.settings)
                                 )
                             }
+                            refreshCoverCacheStats()
                         }
                     }
                 }
@@ -269,7 +328,13 @@ class BrowserViewModel(
     fun prefetchSubfolderCovers(maxItems: Int = 8) {
         if (_uiState.value.isPrefetchingFolderCovers) {
             folderCoverPrefetchJob?.cancel()
-            _uiState.update { it.copy(isPrefetchingFolderCovers = false, folderCoverProgress = null) }
+            _uiState.update {
+                it.copy(
+                    isPrefetchingFolderCovers = false,
+                    folderCoverProgress = null,
+                    toastMessage = "已停止封面生成"
+                )
+            }
             return
         }
         val state = _uiState.value
@@ -284,7 +349,10 @@ class BrowserViewModel(
             .take(remainingBudget)
 
         val totalWork = candidateVideos.size + candidateDirs.size
-        if (totalWork == 0) return
+        if (totalWork == 0) {
+            _uiState.update { it.copy(toastMessage = "当前列表已有封面缓存") }
+            return
+        }
 
         folderCoverPrefetchJob = viewModelScope.launch {
             _uiState.update {
@@ -358,12 +426,20 @@ class BrowserViewModel(
                 _uiState.update { it.copy(folderCoverProgress = "正在生成封面 $completed/$totalWork") }
             }
 
-            _uiState.update { it.copy(isPrefetchingFolderCovers = false, folderCoverProgress = null) }
+            refreshCoverCacheStats()
+            _uiState.update {
+                it.copy(
+                    isPrefetchingFolderCovers = false,
+                    folderCoverProgress = null,
+                    toastMessage = "封面处理完成（$completed 项）"
+                )
+            }
         }
     }
 
     fun reloadLocalStateAfterPlayback() {
         val cid = _uiState.value.currentCid
+        refreshCoverCacheStats()
         viewModelScope.launch {
             val cached = repository.getCachedFolderItems(cid)
             if (cached.isNotEmpty()) {
@@ -387,11 +463,25 @@ class BrowserViewModel(
         refreshCurrentFolder()
     }
 
-    fun toggleGridColumns() {
+    /**
+     * Cycles layout view modes: 2-column grid -> 3-column compact -> 1-column detail list -> 2-column grid.
+     */
+    fun cycleGridColumns() {
         viewModelScope.launch {
             repository.updateSettings { s ->
-                s.copy(gridColumns = if (s.gridColumns == 2) 3 else 2)
+                val next = when (s.gridColumns) {
+                    2 -> 3
+                    3 -> 1
+                    else -> 2
+                }
+                s.copy(gridColumns = next)
             }
+        }
+    }
+
+    fun setGridColumns(columns: Int) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(gridColumns = columns.coerceIn(1, 3)) }
         }
     }
 
@@ -431,8 +521,15 @@ class BrowserViewModel(
         }
     }
 
+    fun toggleSortDirection() {
+        val s = _uiState.value.settings
+        updateSort(s.sortOrder, !s.sortAscending)
+    }
+
     fun clearCoverCache() {
         repository.clearCoverCache()
+        refreshCoverCacheStats()
+        _uiState.update { it.copy(toastMessage = "已清理本地封面缓存") }
         reloadLocalStateAfterPlayback()
     }
 
