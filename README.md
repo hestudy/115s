@@ -42,6 +42,18 @@
 
 生成的 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。
 
+## GitHub Actions CI 与自动发版
+
+- **持续集成（`.github/workflows/ci.yml`）**：每次推送或向 `main` 提交 PR 时自动运行全部单元测试并构建 Debug APK 上传为工作流产物。
+- **自动发版（`.github/workflows/release.yml`）**：
+  - 推送版本标签即可自动跑测试、编译安装版 APK、生成 SHA-256 校验并发布 GitHub Release：
+    ```bash
+    git tag v0.1.0
+    git push origin v0.1.0
+    ```
+  - 也可在仓库 **Actions → Release Android APK → Run workflow** 手动填入版本号（如 `v0.1.0`）一键发版。
+  - **可选正式签名**：在仓库 `Settings → Secrets and variables → Actions` 配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 四个 Secret 后，发版流会自动使用你的正式签名密钥签名（未配置时默认回退调试签名，保证 APK 可直接安装）。
+
 ## 免责声明
 
 本项目仅供个人学习、技术研究与自有 115 会员账号单人自用，不内置任何第三方资源或共享服务。请遵守 115 平台服务条款，切勿用于批量爬取、高频并发扫描或违规外链分发。
