@@ -11,6 +11,8 @@ import com.pan115.player.data.local.SessionStore
 import com.pan115.player.data.model.Pan115Constants
 import com.pan115.player.data.remote.Pan115ApiClient
 import com.pan115.player.data.repository.Pan115Repository
+import com.pan115.player.data.update.ApkInstaller
+import com.pan115.player.data.update.AppUpdateService
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -48,6 +50,9 @@ class AppContainer(context: Context) {
         database = database,
         coverCache = coverCacheManager
     )
+
+    val appUpdateService: AppUpdateService = AppUpdateService(okHttpClient = okHttpClient)
+    val updatesDirectoryProvider: () -> java.io.File = { ApkInstaller.updatesDirectory(context) }
 
     fun createCoverImageLoader(context: Context): ImageLoader {
         val coverHttpClient = okHttpClient.newBuilder()

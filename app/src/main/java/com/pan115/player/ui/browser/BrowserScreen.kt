@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.ViewModule
 import androidx.compose.material3.CircularProgressIndicator
@@ -107,12 +108,15 @@ import com.pan115.player.ui.theme.SkyAccent
 import com.pan115.player.ui.theme.TextPrimary
 import com.pan115.player.ui.theme.TextSecondary
 import com.pan115.player.ui.theme.VipAmber
+import com.pan115.player.ui.update.UpdateUiState
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowserScreen(
     viewModel: BrowserViewModel,
+    updateState: UpdateUiState = UpdateUiState(),
+    onCheckForUpdate: () -> Unit = {},
     onPlayVideo: (CloudItem) -> Unit,
     onPlayHistory: (PlaybackHistoryEntity) -> Unit,
     onRequireLogin: () -> Unit
@@ -125,6 +129,12 @@ fun BrowserScreen(
     LaunchedEffect(state.authExpired) {
         if (state.authExpired) {
             onRequireLogin()
+        }
+    }
+
+    LaunchedEffect(updateState.dialogState) {
+        if (updateState.dialogState != com.pan115.player.ui.update.UpdateDialogState.Hidden) {
+            showSettingsSheet = false
         }
     }
 
@@ -502,6 +512,7 @@ fun BrowserScreen(
         BrowserSettingsSheet(
             credential = credential,
             settings = state.settings,
+            updateState = updateState,
             onDismiss = { showSettingsSheet = false },
             onToggleFilterNonVideo = viewModel::updateFilterNonVideo,
             onSelectMinSizeMb = viewModel::updateMinVideoSizeMb,
@@ -509,6 +520,12 @@ fun BrowserScreen(
             onTogglePreferOriginal = viewModel::updatePreferOriginal,
             onSelectLongPressSpeed = viewModel::updateLongPressBoostSpeed,
             onSelectSort = viewModel::updateSort,
+            onCheckForUpdate = {
+                if (updateState.latestRelease != null) {
+                    showSettingsSheet = false
+                }
+                onCheckForUpdate()
+            },
             onClearCoverCache = {
                 viewModel.clearCoverCache()
                 showSettingsSheet = false
@@ -935,6 +952,7 @@ private fun VideoCoverCard(
 private fun BrowserSettingsSheet(
     credential: Pan115Credential,
     settings: UserSettings,
+    updateState: UpdateUiState,
     onDismiss: () -> Unit,
     onToggleFilterNonVideo: (Boolean) -> Unit,
     onSelectMinSizeMb: (Int) -> Unit,
@@ -942,6 +960,7 @@ private fun BrowserSettingsSheet(
     onTogglePreferOriginal: (Boolean) -> Unit,
     onSelectLongPressSpeed: (Float) -> Unit,
     onSelectSort: (FileSortOrder, Boolean) -> Unit,
+    onCheckForUpdate: () -> Unit,
     onClearCoverCache: () -> Unit,
     onLogout: () -> Unit
 ) {
@@ -1078,7 +1097,45 @@ private fun BrowserSettingsSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(16.dp))
+            HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // In-App Update Check Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = "应用版本 v${updateState.currentVersion}",
+                        style = MaterialTheme.typography.bodyMedium.merge(TextStyle(fontFeatureSettings = "tnum")),
+                        fontWeight = FontWeight.Medium,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = updateState.statusSummary ?: "点击检查 GitHub 最新 Release",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (updateState.latestRelease != null) IceCyan else TextSecondary,
+                        modifier = Modifier.testTag("update_status_summary")
+                    )
+                }
+                LiquidGlassPill(
+                    label = when {
+                        updateState.isChecking -> "检查中..."
+                        updateState.latestRelease != null -> "更新 ${updateState.latestRelease.tagName}"
+                        else -> "检查更新"
+                    },
+                    selected = updateState.latestRelease != null,
+                    icon = Icons.Default.SystemUpdate,
+                    minHeight = 38.dp,
+                    onClick = onCheckForUpdate,
+                    modifier = Modifier.testTag("btn_check_update")
+                )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
             HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
             Spacer(modifier = Modifier.height(14.dp))
 
