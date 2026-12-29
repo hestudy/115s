@@ -80,16 +80,6 @@ class PlayerViewModel(
                     fallbackDurationSec = request.durationSeconds
                 )
 
-                // Cache thumb_url from files/video if we still don't have a local cover
-                if (repository.getLocalCoverPath(request.coverCacheKey) == null && info.thumbUrl.isNotBlank()) {
-                    launch {
-                        val saved = repository.cacheCoverFromUrl(request.coverCacheKey, info.thumbUrl)
-                        if (saved != null) {
-                            _uiState.update { it.copy(hasLocalCover = true) }
-                        }
-                    }
-                }
-
                 val preferred = history?.preferredQualityId?.takeIf { it.isNotBlank() }?.let { savedId ->
                     info.streams.firstOrNull { it.id == savedId }
                 } ?: info.bestDefaultStream(settings.preferOriginalQuality)

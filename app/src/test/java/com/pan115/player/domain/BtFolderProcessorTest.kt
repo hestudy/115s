@@ -34,7 +34,7 @@ class BtFolderProcessorTest {
     )
 
     @Test
-    fun processFolderItems_filtersBtJunkAndMatchesSiblingPosterCover() {
+    fun processFolderItems_filtersBtJunkAndDoesNotAttachSiblingOrCloudCovers() {
         val items = listOf(
             makeItem("d1", "Season 1", isDir = true),
             makeItem("f1", "readme.txt", sizeMb = 1),
@@ -57,8 +57,8 @@ class BtFolderProcessorTest {
         assertEquals(2, processed.size)
         assertEquals("d1", processed[0].id)
         assertEquals("f6", processed[1].id)
-        // Missing video thumb was automatically enriched from sibling poster.jpg
-        assertEquals("https://img.115.com/poster.jpg", processed[1].thumbUrl)
+        // Covers must come purely from local frame extraction, never from sibling images
+        assertEquals("", processed[1].thumbUrl)
     }
 
     @Test

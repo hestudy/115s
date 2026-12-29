@@ -155,7 +155,8 @@ data class VideoPlayInfo(
 data class UserSettings(
     val filterNonVideoFiles: Boolean = true,
     val minVideoSizeMb: Int = 50,
-    val useFolderImageAsCover: Boolean = true,
+    val useFolderImageAsCover: Boolean = false,
+    val autoExtractCovers: Boolean = true,
     val preferOriginalQuality: Boolean = true,
     val longPressBoostSpeed: Float = 2.0f,
     val gridColumns: Int = 2,

@@ -39,6 +39,7 @@ class SessionStore(private val context: Context) {
         val FILTER_NON_VIDEO = booleanPreferencesKey("filter_non_video")
         val MIN_VIDEO_SIZE_MB = intPreferencesKey("min_video_size_mb")
         val USE_FOLDER_IMAGE_COVER = booleanPreferencesKey("use_folder_image_cover")
+        val AUTO_EXTRACT_COVERS = booleanPreferencesKey("auto_extract_covers")
         val PREFER_ORIGINAL = booleanPreferencesKey("prefer_original")
         val LONG_PRESS_BOOST_SPEED = floatPreferencesKey("long_press_boost_speed")
         val GRID_COLUMNS = intPreferencesKey("grid_columns")
@@ -67,7 +68,8 @@ class SessionStore(private val context: Context) {
         UserSettings(
             filterNonVideoFiles = prefs[Keys.FILTER_NON_VIDEO] ?: true,
             minVideoSizeMb = prefs[Keys.MIN_VIDEO_SIZE_MB] ?: 50,
-            useFolderImageAsCover = prefs[Keys.USE_FOLDER_IMAGE_COVER] ?: true,
+            useFolderImageAsCover = prefs[Keys.USE_FOLDER_IMAGE_COVER] ?: false,
+            autoExtractCovers = prefs[Keys.AUTO_EXTRACT_COVERS] ?: true,
             preferOriginalQuality = prefs[Keys.PREFER_ORIGINAL] ?: true,
             longPressBoostSpeed = prefs[Keys.LONG_PRESS_BOOST_SPEED] ?: 2.0f,
             gridColumns = prefs[Keys.GRID_COLUMNS] ?: 2,
@@ -119,6 +121,7 @@ class SessionStore(private val context: Context) {
             prefs[Keys.FILTER_NON_VIDEO] = updated.filterNonVideoFiles
             prefs[Keys.MIN_VIDEO_SIZE_MB] = updated.minVideoSizeMb
             prefs[Keys.USE_FOLDER_IMAGE_COVER] = updated.useFolderImageAsCover
+            prefs[Keys.AUTO_EXTRACT_COVERS] = updated.autoExtractCovers
             prefs[Keys.PREFER_ORIGINAL] = updated.preferOriginalQuality
             prefs[Keys.LONG_PRESS_BOOST_SPEED] = updated.longPressBoostSpeed
             prefs[Keys.GRID_COLUMNS] = updated.gridColumns

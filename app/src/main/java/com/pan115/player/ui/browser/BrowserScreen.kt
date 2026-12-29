@@ -38,6 +38,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -45,6 +46,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -86,7 +89,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -102,6 +107,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -136,6 +142,7 @@ import com.pan115.player.ui.theme.TextTertiary
 import com.pan115.player.ui.theme.VipAmber
 import com.pan115.player.ui.update.UpdateUiState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import java.io.File
 
 @Composable
@@ -171,13 +178,16 @@ fun BrowserScreen(
         onRefresh = viewModel::refreshCurrentFolder,
         onLoadMore = viewModel::loadMore,
         onSearchQueryChange = viewModel::updateSearchQuery,
+        onSubmitSearch = viewModel::submitSearch,
         onItemFilterChange = viewModel::updateItemFilter,
+        onVisibleItemIdsChanged = viewModel::updateVisibleItemIds,
         onPrefetchCovers = { viewModel.prefetchSubfolderCovers() },
         onCycleViewMode = viewModel::cycleGridColumns,
         onSetViewMode = viewModel::setGridColumns,
         onToggleFilterNonVideo = viewModel::updateFilterNonVideo,
         onSelectMinSizeMb = viewModel::updateMinVideoSizeMb,
         onToggleFolderImageCover = viewModel::updateUseFolderImageCover,
+        onToggleAutoExtractCovers = viewModel::updateAutoExtractCovers,
         onTogglePreferOriginal = viewModel::updatePreferOriginal,
         onSelectLongPressSpeed = viewModel::updateLongPressBoostSpeed,
         onSelectSort = viewModel::updateSort,
@@ -209,13 +219,16 @@ fun BrowserScreenContent(
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
+    onSubmitSearch: () -> Unit = {},
     onItemFilterChange: (BrowserItemFilter) -> Unit,
+    onVisibleItemIdsChanged: (List<String>) -> Unit = {},
     onPrefetchCovers: () -> Unit,
     onCycleViewMode: () -> Unit,
     onSetViewMode: (Int) -> Unit,
     onToggleFilterNonVideo: (Boolean) -> Unit,
     onSelectMinSizeMb: (Int) -> Unit,
-    onToggleFolderImageCover: (Boolean) -> Unit,
+    onToggleFolderImageCover: (Boolean) -> Unit = {},
+    onToggleAutoExtractCovers: (Boolean) -> Unit = {},
     onTogglePreferOriginal: (Boolean) -> Unit,
     onSelectLongPressSpeed: (Float) -> Unit,
     onSelectSort: (FileSortOrder, Boolean) -> Unit,
@@ -264,6 +277,46 @@ fun BrowserScreenContent(
     val visibleItems = state.visibleItems
     val gridCols = state.settings.gridColumns.coerceIn(1, 3)
     val pullRefreshState = rememberPullToRefreshState()
+    val gridState = rememberLazyGridState()
+
+    val latestState by rememberUpdatedState(state)
+    val latestVisibleItems by rememberUpdatedState(visibleItems)
+    val latestOnLoadMore by rememberUpdatedState(onLoadMore)
+    val latestOnVisibleItemIdsChanged by rememberUpdatedState(onVisibleItemIdsChanged)
+
+    LaunchedEffect(state.currentCid, state.itemFilter, state.isRemoteSearchActive) {
+        gridState.scrollToItem(0)
+    }
+
+    LaunchedEffect(gridState) {
+        snapshotFlow {
+            val validKeys = latestVisibleItems.mapTo(HashSet()) { it.id }
+            gridState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                (info.key as? String)?.takeIf { it in validKeys }
+            }
+        }
+            .distinctUntilChanged()
+            .collect { ids ->
+                latestOnVisibleItemIdsChanged(ids)
+            }
+    }
+
+    LaunchedEffect(gridState) {
+        snapshotFlow {
+            val layout = gridState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val total = layout.totalItemsCount
+            val s = latestState
+            val nearBottom = total > 0 && lastVisible >= (total - 6).coerceAtLeast(0)
+            nearBottom && s.hasMore && !s.isLoading && !s.isLoadingMore && s.errorMessage == null
+        }
+            .distinctUntilChanged()
+            .collect { shouldLoadMore ->
+                if (shouldLoadMore) {
+                    latestOnLoadMore()
+                }
+            }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         LiquidAuroraBackdrop(intensity = 0.88f, animate = !showSettingsSheet)
@@ -330,14 +383,27 @@ fun BrowserScreenContent(
                                 )
                             }
                         }
-                        val subtitle = when {
-                            state.searchQuery.isNotBlank() || state.itemFilter != BrowserItemFilter.ALL ->
-                                "筛选 ${visibleItems.size} / ${state.displayItems.size} 项"
-                            state.totalCount > 0 ->
-                                "显示 ${state.displayItems.size} / 共 ${state.totalCount} 项"
-                            state.displayItems.isNotEmpty() ->
-                                "共 ${state.displayItems.size} 项"
-                            else -> ""
+                        val subtitle = buildString {
+                            val base = when {
+                                state.isRemoteSearchActive ->
+                                    if (state.totalCount > 0) "搜索结果 ${visibleItems.size} / 共 ${state.totalCount} 项"
+                                    else "搜索结果 ${visibleItems.size} 项"
+                                state.isRecursiveVideoActive ->
+                                    if (state.totalCount > 0) "全部视频 ${visibleItems.size} / 共 ${state.totalCount} 个"
+                                    else "全部视频 ${visibleItems.size} 个"
+                                state.searchQuery.isNotBlank() || state.itemFilter != BrowserItemFilter.ALL ->
+                                    "筛选 ${visibleItems.size} / ${state.displayItems.size} 项"
+                                state.totalCount > 0 ->
+                                    "显示 ${state.displayItems.size} / 共 ${state.totalCount} 项"
+                                state.displayItems.isNotEmpty() ->
+                                    "共 ${state.displayItems.size} 项"
+                                else -> ""
+                            }
+                            append(base)
+                            if (state.isAutoExtractingCover) {
+                                if (isNotEmpty()) append(" · ")
+                                append("提取封面中")
+                            }
                         }
                         if (subtitle.isNotEmpty()) {
                             Text(
@@ -446,7 +512,11 @@ fun BrowserScreenContent(
                             Box(modifier = Modifier.weight(1f)) {
                                 if (state.searchQuery.isEmpty()) {
                                     Text(
-                                        text = "筛选当前目录影片或文件夹名称...",
+                                        text = if (state.itemFilter == BrowserItemFilter.VIDEOS) {
+                                            "搜索当前目录及子目录视频..."
+                                        } else {
+                                            "搜索当前目录及子目录..."
+                                        },
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = TextTertiary
                                     )
@@ -455,6 +525,8 @@ fun BrowserScreenContent(
                                     value = state.searchQuery,
                                     onValueChange = onSearchQueryChange,
                                     singleLine = true,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(onSearch = { onSubmitSearch() }),
                                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = TextPrimary),
                                     cursorBrush = SolidColor(SkyAccent),
                                     modifier = Modifier
@@ -515,8 +587,13 @@ fun BrowserScreenContent(
                 )
             }
 
-            // Quick Filter + Sort Direction Ribbon (visible whenever directory has items)
-            if (state.displayItems.isNotEmpty()) {
+            // Quick Filter + Sort Direction Ribbon (always stay reachable once filtering/searching)
+            if (state.displayItems.isNotEmpty() ||
+                state.itemFilter != BrowserItemFilter.ALL ||
+                state.searchQuery.isNotBlank() ||
+                state.isRemoteSearchActive ||
+                state.isRecursiveVideoActive
+            ) {
                 QuickFilterSortBar(
                     activeFilter = state.itemFilter,
                     sortOrder = state.settings.sortOrder,
@@ -547,7 +624,15 @@ fun BrowserScreenContent(
                         ) {
                             CircularProgressIndicator(color = SkyAccent, strokeWidth = 3.dp)
                             Spacer(modifier = Modifier.height(12.dp))
-                            Text("正在加载 115 目录...", color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                text = when {
+                                    state.isRemoteSearchActive -> "正在搜索 115 云盘..."
+                                    state.isRecursiveVideoActive -> "正在扫描子目录视频..."
+                                    else -> "正在加载 115 目录..."
+                                },
+                                color = TextSecondary,
+                                style = MaterialTheme.typography.bodySmall
+                            )
                         }
                     }
                 }
@@ -599,6 +684,7 @@ fun BrowserScreenContent(
                     modifier = Modifier.weight(1f)
                 ) {
                     LazyVerticalGrid(
+                        state = gridState,
                         columns = GridCells.Fixed(gridCols),
                         contentPadding = PaddingValues(
                             start = 12.dp,
@@ -784,10 +870,20 @@ fun BrowserScreenContent(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (state.isLoadingMore) {
-                                        CircularProgressIndicator(modifier = Modifier.size(28.dp), color = SkyAccent)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            CircularProgressIndicator(modifier = Modifier.size(22.dp), color = SkyAccent, strokeWidth = 2.5.dp)
+                                            Text(
+                                                text = "正在加载更多...",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = TextSecondary
+                                            )
+                                        }
                                     } else {
                                         LiquidGlassPill(
-                                            label = "加载更多",
+                                            label = if (state.errorMessage != null) "重试加载更多" else "加载更多",
                                             selected = false,
                                             minHeight = 40.dp,
                                             onClick = onLoadMore
@@ -828,7 +924,7 @@ fun BrowserScreenContent(
             onDismiss = { showSettingsSheet = false },
             onToggleFilterNonVideo = onToggleFilterNonVideo,
             onSelectMinSizeMb = onSelectMinSizeMb,
-            onToggleFolderImageCover = onToggleFolderImageCover,
+            onToggleAutoExtractCovers = onToggleAutoExtractCovers,
             onTogglePreferOriginal = onTogglePreferOriginal,
             onSelectLongPressSpeed = onSelectLongPressSpeed,
             onSelectViewMode = onSetViewMode,
@@ -1212,9 +1308,7 @@ private fun FolderCard(
                     .background(Color(0x28050A14)),
                 contentAlignment = Alignment.Center
             ) {
-                val coverModel: Any? = singleMainVideo?.let { v ->
-                    v.localCoverPath?.let { File(it) } ?: v.thumbUrl.takeIf { it.isNotBlank() }
-                }
+                val coverModel: Any? = singleMainVideo?.localCoverPath?.let { File(it) }
                 if (coverModel != null) {
                     AsyncImage(
                         model = coverModel,
@@ -1330,7 +1424,6 @@ private fun VideoCoverCard(
                     .background(Color(0xFF0A101B))
             ) {
                 val coverModel: Any? = item.localCoverPath?.let { File(it) }
-                    ?: item.thumbUrl.takeIf { it.isNotBlank() }
 
                 if (coverModel != null) {
                     AsyncImage(
@@ -1484,9 +1577,7 @@ private fun FolderListRow(
                     .background(Color(0x33050A14)),
                 contentAlignment = Alignment.Center
             ) {
-                val coverModel: Any? = singleMainVideo?.let { v ->
-                    v.localCoverPath?.let { File(it) } ?: v.thumbUrl.takeIf { it.isNotBlank() }
-                }
+                val coverModel: Any? = singleMainVideo?.localCoverPath?.let { File(it) }
                 if (coverModel != null) {
                     AsyncImage(
                         model = coverModel,
@@ -1584,7 +1675,6 @@ private fun VideoListRow(
                     .background(Color(0xFF0A101B))
             ) {
                 val coverModel: Any? = item.localCoverPath?.let { File(it) }
-                    ?: item.thumbUrl.takeIf { it.isNotBlank() }
 
                 if (coverModel != null) {
                     AsyncImage(
@@ -1698,7 +1788,7 @@ private fun BrowserSettingsSheet(
     onDismiss: () -> Unit,
     onToggleFilterNonVideo: (Boolean) -> Unit,
     onSelectMinSizeMb: (Int) -> Unit,
-    onToggleFolderImageCover: (Boolean) -> Unit,
+    onToggleAutoExtractCovers: (Boolean) -> Unit,
     onTogglePreferOriginal: (Boolean) -> Unit,
     onSelectLongPressSpeed: (Float) -> Unit,
     onSelectViewMode: (Int) -> Unit,
@@ -1862,10 +1952,10 @@ private fun BrowserSettingsSheet(
                 HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
 
                 SettingSwitchRow(
-                    title = "同目录 BT 海报作为兜底封面",
-                    subtitle = "视频无缩略图时自动使用目录内的 poster/cover 大图",
-                    checked = settings.useFolderImageAsCover,
-                    onCheckedChange = onToggleFolderImageCover
+                    title = "自动提取可视区视频封面",
+                    subtitle = "浏览时按低频串行本地抽帧，遇风控自动暂停",
+                    checked = settings.autoExtractCovers,
+                    onCheckedChange = onToggleAutoExtractCovers
                 )
             }
 

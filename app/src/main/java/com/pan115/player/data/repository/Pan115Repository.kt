@@ -29,11 +29,11 @@ class Pan115Repository(
     private val sessionStore: SessionStore,
     private val database: Pan115Database,
     private val coverCache: CoverCacheManager
-) {
-    val cachedCredential: StateFlow<Pan115Credential> = sessionStore.cachedCredential
+) : BrowserDataSource {
+    override val cachedCredential: StateFlow<Pan115Credential> = sessionStore.cachedCredential
     val credentialFlow: Flow<Pan115Credential> = sessionStore.credentialFlow
-    val settingsFlow: Flow<UserSettings> = sessionStore.settingsFlow
-    val recentHistoryFlow: Flow<List<PlaybackHistoryEntity>> = database.playbackHistoryDao().observeRecent(60)
+    override val settingsFlow: Flow<UserSettings> = sessionStore.settingsFlow
+    override val recentHistoryFlow: Flow<List<PlaybackHistoryEntity>> = database.playbackHistoryDao().observeRecent(60)
 
     suspend fun hydrateSession(): Pan115Credential = sessionStore.hydrate()
 
@@ -91,16 +91,16 @@ class Pan115Repository(
 
     suspend fun checkSessionValid(): Boolean = api.checkSessionValid()
 
-    suspend fun logout() {
+    override suspend fun logout() {
         sessionStore.clearCredential()
         database.cloudItemDao().clearAll()
     }
 
-    suspend fun updateSettings(transform: (UserSettings) -> UserSettings) {
+    override suspend fun updateSettings(transform: (UserSettings) -> UserSettings) {
         sessionStore.updateSettings(transform)
     }
 
-    suspend fun getCachedFolderItems(cid: String): List<CloudItem> {
+    override suspend fun getCachedFolderItems(cid: String): List<CloudItem> {
         val entities = database.cloudItemDao().getByParent(cid)
         if (entities.isEmpty()) return emptyList()
         val historyMap = database.playbackHistoryDao().getAll().associateBy { it.pickCode }
@@ -114,12 +114,12 @@ class Pan115Repository(
         }
     }
 
-    suspend fun fetchFolderPage(
+    override suspend fun fetchFolderPage(
         cid: String,
-        offset: Int = 0,
-        limit: Int = 100,
-        order: FileSortOrder = FileSortOrder.USER_PTIME,
-        asc: Boolean = false
+        offset: Int,
+        limit: Int,
+        order: FileSortOrder,
+        asc: Boolean
     ): FilePageResult {
         val page = api.listFiles(cid = cid, offset = offset, limit = limit, order = order, asc = asc)
         val now = System.currentTimeMillis()
@@ -130,8 +130,62 @@ class Pan115Repository(
             page.items.map { CachedCloudItemEntity.fromDomain(it, now) }
         )
 
+        return page.copy(items = enrichWithLocalState(page.items))
+    }
+
+    /**
+     * Fetches videos recursively across [cid] and all nested subdirectories using 115's native
+     * show_dir=0 & type=4 query. Intentionally bypasses Room directory cache so nested results
+     * never overwrite or corrupt normal folder structure.
+     */
+    override suspend fun fetchRecursiveVideoPage(
+        cid: String,
+        offset: Int,
+        limit: Int,
+        order: FileSortOrder,
+        asc: Boolean
+    ): FilePageResult {
+        val page = api.listFiles(
+            cid = cid,
+            offset = offset,
+            limit = limit,
+            order = order,
+            asc = asc,
+            showDir = false,
+            fileType = 4
+        )
+        return page.copy(items = enrichWithLocalState(page.items))
+    }
+
+    /**
+     * Searches files/videos recursively under [cid] via 115's server-side search endpoint.
+     * Results stay in memory and do not pollute Room folder caches.
+     */
+    override suspend fun searchCloudItems(
+        cid: String,
+        query: String,
+        offset: Int,
+        limit: Int,
+        order: FileSortOrder,
+        asc: Boolean,
+        videosOnly: Boolean
+    ): FilePageResult {
+        val page = api.searchFiles(
+            cid = cid,
+            query = query,
+            offset = offset,
+            limit = limit,
+            order = order,
+            asc = asc,
+            fileType = if (videosOnly) 4 else null
+        )
+        return page.copy(items = enrichWithLocalState(page.items))
+    }
+
+    private suspend fun enrichWithLocalState(items: List<CloudItem>): List<CloudItem> {
+        if (items.isEmpty()) return emptyList()
         val historyMap = database.playbackHistoryDao().getAll().associateBy { it.pickCode }
-        val enriched = page.items.map { item ->
+        return items.map { item ->
             val localCover = coverCache.getCachedCoverFile(item.coverCacheKey)?.absolutePath
             val hist = historyMap[item.pickCode]
             item.copy(
@@ -140,7 +194,6 @@ class Pan115Repository(
                 lastPlayedDurationMs = hist?.durationMs ?: 0L
             )
         }
-        return page.copy(items = enriched)
     }
 
     /**
@@ -165,22 +218,18 @@ class Pan115Repository(
         return coverCache.saveBitmapCover(cacheKey, bitmap)?.absolutePath
     }
 
-    fun getLocalCoverPath(cacheKey: String): String? =
+    override fun getLocalCoverPath(cacheKey: String): String? =
         coverCache.getCachedCoverFile(cacheKey)?.absolutePath
 
     /**
-     * Generates and permanently caches a real cover for a 115 video that lacks cloud thumbnails:
+     * Generates and permanently caches a real local cover for a 115 video strictly by extracting
+     * a video keyframe (never downloading 115's placeholder/unusable cloud thumb_url):
      * 1. Checks local cache first (instant offline hit).
-     * 2. Tries remote thumbUrl if provided.
-     * 3. Uses rate-limited original downurl + MediaMetadataRetriever (HTTP Range keyframe read)
+     * 2. Uses rate-limited original downurl + MediaMetadataRetriever (HTTP Range keyframe read)
      *    at ~10% into the video (avoiding 00:00 black intros) without downloading the full file.
      */
-    suspend fun generateVideoCover(item: CloudItem): String? {
+    override suspend fun generateVideoCover(item: CloudItem): String? {
         getLocalCoverPath(item.coverCacheKey)?.let { return it }
-
-        if (item.thumbUrl.isNotBlank()) {
-            cacheCoverFromUrl(item.coverCacheKey, item.thumbUrl)?.let { return it }
-        }
 
         if (item.pickCode.isBlank()) return null
 
@@ -299,13 +348,13 @@ class Pan115Repository(
         database.playbackHistoryDao().upsert(entry)
     }
 
-    suspend fun deletePlaybackHistory(pickCode: String) {
+    override suspend fun deletePlaybackHistory(pickCode: String) {
         database.playbackHistoryDao().delete(pickCode)
     }
 
-    fun getCoverCacheStats(): Pair<Int, Long> = coverCache.getCacheStats()
+    override fun getCoverCacheStats(): Pair<Int, Long> = coverCache.getCacheStats()
 
-    fun clearCoverCache() {
+    override fun clearCoverCache() {
         coverCache.clearCache()
     }
 }

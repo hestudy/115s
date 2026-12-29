@@ -7,21 +7,20 @@ import java.util.Locale
 
 /**
  * Pure domain logic for cleaning up messy BT download directories:
- * - Filters out .nfo / .txt / .url / tiny sample videos
- * - Matches sibling BT poster/cover images to videos when appropriate
+ * - Filters out .nfo / .txt / .url / images / tiny sample videos
  * - Formats file sizes and durations consistently
+ *
+ * Video covers are extracted purely from local video frames (cloud thumbs and folder images are not used).
  */
 object BtFolderProcessor {
 
     private val SAMPLE_REGEX = Regex("""(^|[._\-\s])sample([._\-\s]|$)""", RegexOption.IGNORE_CASE)
-    private val COVER_NAME_PRIORITY = listOf("poster", "cover", "folder", "fanart", "thumb")
 
     fun processFolderItems(
         rawItems: List<CloudItem>,
         settings: UserSettings
     ): List<CloudItem> {
         val directories = rawItems.filter { it.isDirectory }
-        val images = rawItems.filter { !it.isDirectory && it.isImage }
         val minBytes = settings.minVideoSizeMb.coerceAtLeast(0).toLong() * 1024L * 1024L
 
         val filteredFiles = rawItems.filter { item ->
@@ -35,24 +34,8 @@ object BtFolderProcessor {
             true
         }
 
-        val bestFolderImageThumb = if (settings.useFolderImageAsCover) {
-            pickBestFolderCoverImage(images)?.thumbUrl.orEmpty()
-        } else {
-            ""
-        }
-
-        val enrichedFiles = filteredFiles.map { video ->
-            if (video.thumbUrl.isBlank() && video.localCoverPath.isNullOrBlank() && bestFolderImageThumb.isNotBlank()) {
-                val matchedImage = findMatchingImageForVideo(video, images)?.thumbUrl.orEmpty()
-                    .ifBlank { bestFolderImageThumb }
-                video.copy(thumbUrl = matchedImage)
-            } else {
-                video
-            }
-        }
-
         val sortedDirs = sortItems(directories, settings.sortOrder, settings.sortAscending)
-        val sortedFiles = sortItems(enrichedFiles, settings.sortOrder, settings.sortAscending)
+        val sortedFiles = sortItems(filteredFiles, settings.sortOrder, settings.sortAscending)
         return sortedDirs + sortedFiles
     }
 
@@ -68,24 +51,6 @@ object BtFolderProcessor {
         val videos = processed.filter { it.isVideo }
         val subDirs = processed.filter { it.isDirectory }
         return if (videos.size == 1 && subDirs.isEmpty()) videos.first() else null
-    }
-
-    private fun pickBestFolderCoverImage(images: List<CloudItem>): CloudItem? {
-        val withThumb = images.filter { it.thumbUrl.isNotBlank() }
-        if (withThumb.isEmpty()) return null
-        for (keyword in COVER_NAME_PRIORITY) {
-            withThumb.firstOrNull { it.name.contains(keyword, ignoreCase = true) }?.let { return it }
-        }
-        return withThumb.maxByOrNull { it.sizeBytes }
-    }
-
-    private fun findMatchingImageForVideo(video: CloudItem, images: List<CloudItem>): CloudItem? {
-        val baseName = video.name.substringBeforeLast('.')
-        if (baseName.length < 3) return null
-        return images.firstOrNull { img ->
-            img.thumbUrl.isNotBlank() &&
-                img.name.substringBeforeLast('.').equals(baseName, ignoreCase = true)
-        }
     }
 
     private fun sortItems(

@@ -48,6 +48,7 @@ class Pan115ApiClientTest {
                 userInfoUrl = "$base/userinfo",
                 fileListUrl = "$base/files",
                 fileListNatsortUrl = "$base/natsort/files",
+                fileSearchUrl = "$base/files/search",
                 videoInfoUrl = "$base/files/video",
                 videoM3u8PrimaryTemplate = "$base/m3u8/%s.m3u8",
                 videoM3u8FallbackTemplate = "$base/m3u8-fallback/%s.m3u8",
@@ -205,5 +206,108 @@ class Pan115ApiClientTest {
         assertNotNull(info.previewStream)
         assertEquals("https://cdn.115.com/360p.m3u8", info.previewStream!!.url)
         assertEquals(Pan115Constants.DEFAULT_USER_AGENT, info.streams[0].headers["User-Agent"])
+    }
+
+    @Test
+    fun listFiles_recursiveVideos_sendsShowDirZeroAndTypeFourAndPreservesNestedParentIds() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """{
+                    "state":true,
+                    "count":250,
+                    "offset":100,
+                    "data":[
+                        {"fid":"v101","cid":"sub_dir_1","n":"Nested.Movie.1.mkv","ico":"mkv","s":12000000000,"sha":"SHA101","pc":"pc101","iv":1,"play_long":5400,"vdi":5},
+                        {"fid":"v102","cid":"sub_dir_2","n":"Nested.Movie.2.mp4","ico":"mp4","s":8000000000,"sha":"SHA102","pc":"pc102","iv":1,"play_long":4800,"vdi":3}
+                    ]
+                }"""
+            )
+        )
+
+        val page = api.listFiles(
+            cid = "root_folder",
+            offset = 100,
+            limit = 50,
+            showDir = false,
+            fileType = 4
+        )
+
+        val recorded = server.takeRequest()
+        val reqUrl = recorded.requestUrl!!
+        assertEquals("/files", reqUrl.encodedPath)
+        assertEquals("root_folder", reqUrl.queryParameter("cid"))
+        assertEquals("0", reqUrl.queryParameter("show_dir"))
+        assertEquals("4", reqUrl.queryParameter("type"))
+        assertEquals("100", reqUrl.queryParameter("offset"))
+        assertEquals("50", reqUrl.queryParameter("limit"))
+        assertEquals("0", reqUrl.queryParameter("snap"))
+
+        assertEquals(2, page.items.size)
+        assertTrue(page.hasMore)
+        assertEquals(250, page.totalCount)
+        assertEquals("sub_dir_1", page.items[0].parentId)
+        assertEquals("sub_dir_2", page.items[1].parentId)
+        assertTrue(page.items.all { it.isVideo && !it.isDirectory })
+    }
+
+    @Test
+    fun searchFiles_sendsSearchParamsSupportsAlternateFieldsAndPagination() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """{
+                    "state":true,
+                    "count":120,
+                    "offset":20,
+                    "data":[
+                        {"fid":"f1","cid":"dir_a","n":"Dune.Part.One.4K.mkv","ico":"mkv","s":40000000000,"sha":"SHAD1","pc":"pcd1","iv":1,"play_long":9300,"vdi":5},
+                        {"file_id":"f2","category_id":"dir_b","file_name":"Dune.Part.Two.4K.mkv","file_size":"52000000000","sha1":"SHAD2","pick_code":"pcd2","iv":1,"play_long":9960,"vdi":5}
+                    ]
+                }"""
+            )
+        )
+
+        val page = api.searchFiles(
+            cid = "42",
+            query = "  Dune 4K  ",
+            offset = 20,
+            limit = 50,
+            fileType = 4
+        )
+
+        val recorded = server.takeRequest()
+        val reqUrl = recorded.requestUrl!!
+        assertEquals("/files/search", reqUrl.encodedPath)
+        assertEquals("42", reqUrl.queryParameter("cid"))
+        assertEquals("Dune 4K", reqUrl.queryParameter("search_value"))
+        assertEquals("20", reqUrl.queryParameter("offset"))
+        assertEquals("50", reqUrl.queryParameter("limit"))
+        assertEquals("4", reqUrl.queryParameter("type"))
+
+        assertEquals(2, page.items.size)
+        assertTrue(page.hasMore)
+        assertEquals(120, page.totalCount)
+        assertEquals("f2", page.items[1].id)
+        assertEquals("dir_b", page.items[1].parentId)
+        assertEquals("Dune.Part.Two.4K.mkv", page.items[1].name)
+        assertEquals("pcd2", page.items[1].pickCode)
+        assertEquals("SHAD2", page.items[1].sha1)
+        assertEquals(52000000000L, page.items[1].sizeBytes)
+
+        // Blank query returns empty without hitting server
+        val blankPage = api.searchFiles(cid = "42", query = "   ")
+        assertTrue(blankPage.items.isEmpty())
+        assertFalse(blankPage.hasMore)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun searchFiles_detectsRiskControl911() = runTest {
+        server.enqueue(MockResponse().setBody("""{"state":false,"errno":911,"error":"verify"}"""))
+        try {
+            api.searchFiles(cid = "0", query = "movie")
+            fail("Expected RiskControlRequired")
+        } catch (e: Pan115Exception.RiskControlRequired) {
+            assertEquals(911, e.errorCode)
+        }
     }
 }

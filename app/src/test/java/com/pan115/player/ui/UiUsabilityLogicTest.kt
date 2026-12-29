@@ -82,5 +82,18 @@ class UiUsabilityLogicTest {
             listOf(video4k),
             base.copy(itemFilter = BrowserItemFilter.VIDEOS, searchQuery = "2160p").visibleItems
         )
+        // Remote search trusts server matches while still applying itemFilter
+        assertEquals(
+            listOf(folder, video4k, video1080),
+            base.copy(searchQuery = "tokenized-query", isRemoteSearchActive = true).visibleItems
+        )
+        assertEquals(
+            listOf(video4k, video1080),
+            base.copy(
+                itemFilter = BrowserItemFilter.VIDEOS,
+                searchQuery = "tokenized-query",
+                isRemoteSearchActive = true
+            ).visibleItems
+        )
     }
 }

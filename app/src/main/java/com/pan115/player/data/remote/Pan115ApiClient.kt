@@ -46,6 +46,7 @@ data class Pan115Endpoints(
     val userInfoUrl: String = "https://my.115.com/?ct=ajax&ac=nav",
     val fileListUrl: String = "https://webapi.115.com/files",
     val fileListNatsortUrl: String = "https://aps.115.com/natsort/files.php",
+    val fileSearchUrl: String = "https://webapi.115.com/files/search",
     val videoInfoUrl: String = "https://webapi.115.com/files/video",
     val videoM3u8PrimaryTemplate: String = "https://115.com/api/video/m3u8/%s.m3u8",
     val videoM3u8FallbackTemplate: String = "https://v.anxia.com/site/api/video/m3u8/%s.m3u8",
@@ -192,7 +193,9 @@ class Pan115ApiClient(
         offset: Int = 0,
         limit: Int = 100,
         order: FileSortOrder = FileSortOrder.USER_PTIME,
-        asc: Boolean = false
+        asc: Boolean = false,
+        showDir: Boolean = true,
+        fileType: Int? = null
     ): FilePageResult = rateLimiter.withPermit {
         withContext(Dispatchers.IO) {
             val cred = requireCredential()
@@ -204,6 +207,8 @@ class Pan115ApiClient(
                 limit = limit,
                 order = order,
                 asc = asc,
+                showDir = showDir,
+                fileType = fileType,
                 cred = cred
             )
 
@@ -218,12 +223,69 @@ class Pan115ApiClient(
                     limit = limit,
                     order = order,
                     asc = asc,
+                    showDir = showDir,
+                    fileType = fileType,
                     cred = cred
                 )
             } else {
                 primaryRoot
             }
 
+            checkBasicError(root)
+            val dataArray = root["data"] as? JsonArray ?: JsonArray(emptyList())
+            val items = dataArray.mapNotNull { elem ->
+                elem.asObjectOrNull()?.let { parseCloudItem(it, safeCid) }
+            }
+            val totalCount = root.int("count", items.size)
+            val respOffset = root.int("offset", offset)
+            val hasMore = (respOffset + items.size) < totalCount && items.isNotEmpty()
+            FilePageResult(
+                cid = safeCid,
+                items = items,
+                totalCount = totalCount,
+                offset = respOffset,
+                hasMore = hasMore
+            )
+        }
+    }
+
+    suspend fun searchFiles(
+        cid: String = "0",
+        query: String,
+        offset: Int = 0,
+        limit: Int = 100,
+        order: FileSortOrder = FileSortOrder.USER_PTIME,
+        asc: Boolean = false,
+        fileType: Int? = null
+    ): FilePageResult = rateLimiter.withPermit {
+        withContext(Dispatchers.IO) {
+            val cred = requireCredential()
+            val safeCid = cid.ifBlank { "0" }
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) {
+                return@withContext FilePageResult(
+                    cid = safeCid,
+                    items = emptyList(),
+                    totalCount = 0,
+                    offset = 0,
+                    hasMore = false
+                )
+            }
+            val urlBuilder = endpoints.fileSearchUrl.toHttpUrl().newBuilder()
+                .addQueryParameter("aid", "1")
+                .addQueryParameter("cid", safeCid)
+                .addQueryParameter("search_value", trimmed)
+                .addQueryParameter("offset", offset.coerceAtLeast(0).toString())
+                .addQueryParameter("limit", limit.coerceIn(1, 500).toString())
+                .addQueryParameter("o", order.apiValue)
+                .addQueryParameter("asc", if (asc) "1" else "0")
+                .addQueryParameter("format", "json")
+                .addQueryParameter("fc_mix", "0")
+            if (fileType != null) {
+                urlBuilder.addQueryParameter("type", fileType.toString())
+            }
+            val req = authedRequestBuilder(urlBuilder.build().toString(), cred).get().build()
+            val root = executeJson(req)
             checkBasicError(root)
             val dataArray = root["data"] as? JsonArray ?: JsonArray(emptyList())
             val items = dataArray.mapNotNull { elem ->
@@ -249,23 +311,27 @@ class Pan115ApiClient(
         limit: Int,
         order: FileSortOrder,
         asc: Boolean,
+        showDir: Boolean,
+        fileType: Int?,
         cred: Pan115Credential
     ): JsonObject {
-        val url = baseUrl.toHttpUrl().newBuilder()
+        val urlBuilder = baseUrl.toHttpUrl().newBuilder()
             .addQueryParameter("aid", "1")
             .addQueryParameter("cid", cid)
             .addQueryParameter("o", order.apiValue)
             .addQueryParameter("asc", if (asc) "1" else "0")
             .addQueryParameter("offset", offset.toString())
-            .addQueryParameter("show_dir", "1")
+            .addQueryParameter("show_dir", if (showDir) "1" else "0")
             .addQueryParameter("limit", limit.coerceIn(1, 500).toString())
-            .addQueryParameter("snap", "1")
+            .addQueryParameter("snap", "0")
             .addQueryParameter("natsort", "0")
             .addQueryParameter("record_open_time", "1")
             .addQueryParameter("format", "json")
             .addQueryParameter("fc_mix", "0")
-            .build()
-        val req = authedRequestBuilder(url.toString(), cred).get().build()
+        if (fileType != null) {
+            urlBuilder.addQueryParameter("type", fileType.toString())
+        }
+        val req = authedRequestBuilder(urlBuilder.build().toString(), cred).get().build()
         return executeJson(req)
     }
 
@@ -500,20 +566,23 @@ class Pan115ApiClient(
     }
 
     internal fun parseCloudItem(obj: JsonObject, fallbackParentId: String): CloudItem {
-        val fid = obj.str("fid")
-        val cid = obj.str("cid")
-        val pid = obj.str("pid")
+        val fid = obj.str("fid").ifBlank { obj.str("file_id") }
+        val cid = obj.str("cid").ifBlank { obj.str("category_id") }
+        val pid = obj.str("pid").ifBlank { obj.str("parent_id") }
         val isDir = fid.isBlank()
         val id = if (isDir) cid else fid
         val parentId = if (isDir) pid.ifBlank { fallbackParentId } else cid.ifBlank { fallbackParentId }
-        val name = obj.str("n")
+        val name = obj.str("n").ifBlank { obj.str("file_name") }
         val ico = obj.str("ico").lowercase(Locale.US)
         val ext = ico.ifBlank { name.substringAfterLast('.', "").lowercase(Locale.US) }
         val isVideo = !isDir && (obj.int("iv") == 1 || obj.lng("play_long") > 0L || ext in videoExtensions)
         val isImage = !isDir && !isVideo && (ext in imageExtensions)
-        val updateRaw = obj.str("t")
+        val updateRaw = obj.str("t").ifBlank { obj.str("te") }
         val updatedAt = parse115Timestamp(updateRaw)
         val createdAt = obj.lng("tp")
+        val sizeBytes = obj.lng("s").takeIf { it > 0L } ?: obj.lng("file_size")
+        val pickCode = obj.str("pc").ifBlank { obj.str("pick_code") }
+        val sha1 = obj.str("sha").ifBlank { obj.str("sha1") }
         val thumb = obj.str("u")
             .ifBlank { obj.str("thumb") }
             .ifBlank { obj.str("pic") }
@@ -524,9 +593,9 @@ class Pan115ApiClient(
             parentId = parentId,
             name = name,
             isDirectory = isDir,
-            sizeBytes = obj.lng("s"),
-            pickCode = obj.str("pc"),
-            sha1 = obj.str("sha"),
+            sizeBytes = sizeBytes,
+            pickCode = pickCode,
+            sha1 = sha1,
             thumbUrl = thumb,
             durationSeconds = obj.lng("play_long"),
             videoDefinition = obj.int("vdi"),

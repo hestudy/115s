@@ -24,7 +24,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -272,7 +274,7 @@ class UiUsabilityInstrumentedTest {
                     onSetViewMode = { cols -> state = state.copy(settings = state.settings.copy(gridColumns = cols)) },
                     onToggleFilterNonVideo = { state = state.copy(settings = state.settings.copy(filterNonVideoFiles = it)) },
                     onSelectMinSizeMb = { state = state.copy(settings = state.settings.copy(minVideoSizeMb = it)) },
-                    onToggleFolderImageCover = { state = state.copy(settings = state.settings.copy(useFolderImageAsCover = it)) },
+                    onToggleAutoExtractCovers = { state = state.copy(settings = state.settings.copy(autoExtractCovers = it)) },
                     onTogglePreferOriginal = { state = state.copy(settings = state.settings.copy(preferOriginalQuality = it)) },
                     onSelectLongPressSpeed = { state = state.copy(settings = state.settings.copy(longPressBoostSpeed = it)) },
                     onSelectSort = { order, asc -> state = state.copy(settings = state.settings.copy(sortOrder = order, sortAscending = asc)) },
@@ -496,5 +498,119 @@ class UiUsabilityInstrumentedTest {
         }
         composeRule.onNodeWithTag("update_dialog_card").assertIsDisplayed()
         saveDeviceScreenshot("09_update_dialog")
+    }
+
+    @Test
+    fun browserAcceptance_recursiveVideoSearchScrollPagingAndAutoCoverSetting() {
+        val poster = createPosterFile("accept_p1.jpg", 0xFF0F2942.toInt(), 0xFF050A14.toInt(), 0xFF38BDF8.toInt())
+        val manyVideos = (1..14).map { idx ->
+            CloudItem(
+                id = "vid_$idx",
+                parentId = "sub_$idx",
+                name = "Nested.Movie.$idx.2160p.REMUX.mkv",
+                isDirectory = false,
+                sizeBytes = 18_000_000_000L,
+                pickCode = "pc_$idx",
+                sha1 = "sha_$idx",
+                thumbUrl = "https://fake-cloud-thumb.invalid/$idx.jpg",
+                localCoverPath = if (idx <= 3) poster else null,
+                durationSeconds = 6400L,
+                videoDefinition = 5,
+                isVideo = true
+            )
+        }
+
+        var loadMoreCalls = 0
+        var submitSearchCalls = 0
+        val reportedVisibleBatches = mutableListOf<List<String>>()
+        var state by mutableStateOf(
+            BrowserUiState(
+                breadcrumbs = listOf(BreadcrumbEntry("0", "全部文件")),
+                rawItems = manyVideos,
+                displayItems = manyVideos,
+                itemFilter = BrowserItemFilter.VIDEOS,
+                isRecursiveVideoActive = true,
+                isAutoExtractingCover = true,
+                hasMore = true,
+                totalCount = 40,
+                settings = UserSettings(gridColumns = 2, autoExtractCovers = true)
+            )
+        )
+
+        composeRule.setContent {
+            Pan115Theme {
+                BrowserScreenContent(
+                    state = state,
+                    credential = Pan115Credential(uid = "10086", userName = "CinemaVIP", isVip = true),
+                    recentHistory = emptyList(),
+                    onNavigateUp = {},
+                    onNavigateBreadcrumb = {},
+                    onOpenFolder = {},
+                    onPlayVideo = {},
+                    onPlayHistory = {},
+                    onRemoveHistory = {},
+                    onRefresh = {},
+                    onLoadMore = {
+                        loadMoreCalls++
+                        state = state.copy(hasMore = false)
+                    },
+                    onSearchQueryChange = { q ->
+                        state = state.copy(searchQuery = q, isRemoteSearchActive = q.isNotBlank())
+                    },
+                    onSubmitSearch = { submitSearchCalls++ },
+                    onItemFilterChange = { f ->
+                        state = state.copy(itemFilter = f, isRecursiveVideoActive = f == BrowserItemFilter.VIDEOS)
+                    },
+                    onVisibleItemIdsChanged = { ids ->
+                        if (ids.isNotEmpty()) reportedVisibleBatches += ids
+                    },
+                    onPrefetchCovers = {},
+                    onCycleViewMode = {},
+                    onSetViewMode = {},
+                    onToggleFilterNonVideo = {},
+                    onSelectMinSizeMb = {},
+                    onToggleAutoExtractCovers = { enabled ->
+                        state = state.copy(settings = state.settings.copy(autoExtractCovers = enabled))
+                    },
+                    onTogglePreferOriginal = {},
+                    onSelectLongPressSpeed = {},
+                    onSelectSort = { _, _ -> },
+                    onToggleSortDirection = {},
+                    onCheckForUpdate = {},
+                    onClearCoverCache = {},
+                    onRefreshCacheStats = {},
+                    onConsumeToast = {},
+                    onDismissRiskControl = {},
+                    onRetryRiskControl = {},
+                    onLogout = {}
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        // 1. Subtitle reflects recursive video count + active cover extraction indicator
+        composeRule.onNodeWithText("全部视频 14 / 共 40 个 · 提取封面中").assertIsDisplayed()
+        assertTrue("Viewport visible item IDs must be reported for auto cover extraction", reportedVisibleBatches.isNotEmpty())
+        saveDeviceScreenshot("10_accept_recursive_videos")
+
+        // 2. Scrolling near bottom triggers infinite scroll loadMore automatically
+        composeRule.onNodeWithTag("browser_grid").performScrollToIndex(12)
+        composeRule.waitForIdle()
+        assertTrue("Scrolling near bottom must auto-trigger onLoadMore", loadMoreCalls >= 1)
+
+        // 3. Search bar shows recursive video placeholder and IME Search triggers immediate submit
+        composeRule.onNodeWithTag("btn_browser_search").performClick()
+        composeRule.onNodeWithText("搜索当前目录及子目录视频...").assertIsDisplayed()
+        composeRule.onNodeWithTag("browser_search_input").performTextInput("REMUX")
+        composeRule.onNodeWithTag("browser_search_input").performImeAction()
+        composeRule.waitForIdle()
+        assertEquals(1, submitSearchCalls)
+        saveDeviceScreenshot("11_accept_remote_search")
+
+        // 4. Settings sheet displays the new viewport auto-cover toggle (replacing folder poster toggle)
+        composeRule.onNodeWithTag("btn_browser_settings").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("自动提取可视区视频封面").assertIsDisplayed()
+        saveDeviceScreenshot("12_accept_settings_autocover", captureDialog = true)
     }
 }
