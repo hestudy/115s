@@ -8,13 +8,20 @@ import com.pan115.player.data.model.Pan115Credential
 import com.pan115.player.data.model.Pan115Exception
 import com.pan115.player.data.model.VideoPlayInfo
 import com.pan115.player.data.model.VideoStreamSource
+import com.pan115.player.data.remote.M3u8Parser
 import com.pan115.player.data.repository.Pan115Repository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class PlayerLaunchRequest(
     val pickCode: String,
@@ -144,15 +151,25 @@ class PlayerViewModel(
                     val updatedStreams = _uiState.value.playInfo?.streams?.map {
                         if (it.isOriginal) fresh else it
                     }.orEmpty()
+                    val updatedPreview = M3u8Parser.selectPreviewStream(updatedStreams)
                     _uiState.update { state ->
                         state.copy(
-                            playInfo = state.playInfo?.copy(streams = updatedStreams),
+                            playInfo = state.playInfo?.copy(
+                                streams = updatedStreams,
+                                previewStream = updatedPreview
+                            ),
                             activeStream = fresh,
                             seekTargetOnLoadMs = currentPositionMs.coerceAtLeast(0L),
                             streamVersion = state.streamVersion + 1,
                             errorMessage = null
                         )
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Pan115Exception.AuthExpired) {
+                    _uiState.update { it.copy(authExpired = true, errorMessage = e.message) }
+                } catch (e: Pan115Exception.RiskControlRequired) {
+                    _uiState.update { it.copy(riskControlUrl = e.verifyUrl, errorMessage = e.message) }
                 } catch (e: Exception) {
                     // Fallback to best HLS stream if original refresh fails
                     val hlsFallback = _uiState.value.playInfo?.streams?.firstOrNull { it.isHls }
@@ -171,33 +188,52 @@ class PlayerViewModel(
     fun saveProgress(positionMs: Long, durationMs: Long) {
         val state = _uiState.value
         val coverPath = repository.getLocalCoverPath(request.coverCacheKey).orEmpty()
-        viewModelScope.launch {
-            repository.savePlaybackProgress(
-                pickCode = request.pickCode,
-                fileId = request.fileId,
-                parentId = request.parentId,
-                title = state.playInfo?.title ?: request.title,
-                sizeBytes = request.sizeBytes,
-                sha1 = request.sha1,
-                positionMs = positionMs.coerceAtLeast(0L),
-                durationMs = durationMs.coerceAtLeast(0L),
-                preferredQualityId = state.activeStream?.id.orEmpty(),
-                localCoverPath = coverPath
-            )
+        // Use an independent persistence scope so disposing/clearing PlayerViewModel on exit
+        // never cancels the final Room playback progress write.
+        persistenceScope.launch {
+            withContext(NonCancellable) {
+                runCatching {
+                    repository.savePlaybackProgress(
+                        pickCode = request.pickCode,
+                        fileId = request.fileId,
+                        parentId = request.parentId,
+                        title = state.playInfo?.title ?: request.title,
+                        sizeBytes = request.sizeBytes,
+                        sha1 = request.sha1,
+                        positionMs = positionMs.coerceAtLeast(0L),
+                        durationMs = durationMs.coerceAtLeast(0L),
+                        preferredQualityId = state.activeStream?.id.orEmpty(),
+                        localCoverPath = coverPath
+                    )
+                }
+            }
         }
     }
 
     fun saveFrameAsCover(bitmap: Bitmap, isAutoCapture: Boolean) {
-        viewModelScope.launch {
-            val scaled = scaleDown(bitmap, 480)
-            val path = repository.saveCapturedCover(request.coverCacheKey, scaled)
-            if (scaled !== bitmap) scaled.recycle()
-            if (path != null) {
-                _uiState.update {
-                    it.copy(
-                        hasLocalCover = true,
-                        coverToastMessage = if (isAutoCapture) null else "已将当前帧保存为视频封面"
-                    )
+        persistenceScope.launch {
+            withContext(NonCancellable) {
+                var scaled: Bitmap? = null
+                try {
+                    scaled = scaleDown(bitmap, 480)
+                    val path = runCatching {
+                        repository.saveCapturedCover(request.coverCacheKey, scaled)
+                    }.getOrNull()
+                    if (path != null) {
+                        _uiState.update {
+                            it.copy(
+                                hasLocalCover = true,
+                                coverToastMessage = if (isAutoCapture) null else "已将当前帧保存为视频封面"
+                            )
+                        }
+                    }
+                } finally {
+                    if (scaled != null && scaled !== bitmap && !scaled.isRecycled) {
+                        scaled.recycle()
+                    }
+                    if (!bitmap.isRecycled) {
+                        bitmap.recycle()
+                    }
                 }
             }
         }
@@ -232,5 +268,9 @@ class PlayerViewModel(
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
             PlayerViewModel(request, repository) as T
+    }
+
+    companion object {
+        private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 }

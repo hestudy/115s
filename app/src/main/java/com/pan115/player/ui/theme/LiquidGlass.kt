@@ -13,9 +13,11 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -206,6 +208,7 @@ fun LiquidAuroraBackdrop(
  * Core Liquid Glass container with tight optical meniscus highlight (no milky washout),
  * directional Fresnel rim, and optional tactile spring squish when clickable.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LiquidGlassSurface(
     modifier: Modifier = Modifier,
@@ -215,30 +218,37 @@ fun LiquidGlassSurface(
     borderWidth: Dp = 1.dp,
     highlightIntensity: Float = 1.0f,
     onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     contentAlignment: Alignment = Alignment.TopStart,
     content: @Composable BoxScope.() -> Unit
 ) {
+    val interactive = onClick != null || onLongClick != null
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (onClick != null && isPressed) 0.97f else 1.0f,
+        targetValue = if (interactive && isPressed) 0.97f else 1.0f,
         animationSpec = LiquidMotion.TactileSpring,
         label = "glass_press_scale"
     )
     val rimBoost by animateFloatAsState(
-        targetValue = if (onClick != null && isPressed) 1.35f else 1.0f,
+        targetValue = if (interactive && isPressed) 1.35f else 1.0f,
         animationSpec = tween(140),
         label = "glass_rim_boost"
     )
 
-    val outerModifier = if (onClick != null) {
-        modifier.clickable(
+    val outerModifier = when {
+        onLongClick != null -> modifier.combinedClickable(
+            interactionSource = interactionSource,
+            indication = null,
+            onClick = { onClick?.invoke() },
+            onLongClick = onLongClick
+        )
+        onClick != null -> modifier.clickable(
             interactionSource = interactionSource,
             indication = null,
             onClick = onClick
         )
-    } else {
-        modifier
+        else -> modifier
     }
 
     Box(

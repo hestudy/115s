@@ -310,4 +310,94 @@ class Pan115ApiClientTest {
             assertEquals(911, e.errorCode)
         }
     }
+
+    @Test
+    fun fetchCardPreviewStream_prefersLowestBitrateHlsWithoutHittingDownUrl() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                #EXTM3U
+                #EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,NAME="FHD"
+                https://cdn.115.com/1080p.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=650000,RESOLUTION=854x480,NAME="SD"
+                https://cdn.115.com/480p.m3u8
+                """.trimIndent()
+            )
+        )
+
+        val stream = api.fetchCardPreviewStream("pc_preview_1")
+        assertNotNull(stream)
+        assertTrue(stream!!.isHls)
+        assertEquals("https://cdn.115.com/480p.m3u8", stream.url)
+        assertEquals(480, stream.resolutionHeight)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun http403_mapsJson911ToRiskControlAndNonAuth403ToApiErrorWithoutFalseLogout() = runTest {
+        // 403 carrying errno 911 must trigger RiskControlRequired, not AuthExpired
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(403)
+                .setBody("""{"state":false,"errno":911,"error":"captcha"}""")
+        )
+        try {
+            api.listFiles(cid = "0")
+            fail("Expected RiskControlRequired")
+        } catch (e: Pan115Exception.RiskControlRequired) {
+            assertEquals(911, e.errorCode)
+        }
+
+        // Plain 403 rate-limit/forbidden must throw ApiError(403), NOT AuthExpired
+        server.enqueue(MockResponse().setResponseCode(403).setBody("Forbidden"))
+        try {
+            api.listFiles(cid = "0")
+            fail("Expected ApiError(403)")
+        } catch (e: Pan115Exception.ApiError) {
+            assertEquals(403, e.errorCode)
+        }
+
+        // HTTP 401 must throw AuthExpired
+        server.enqueue(MockResponse().setResponseCode(401).setBody("Unauthorized"))
+        try {
+            api.listFiles(cid = "0")
+            fail("Expected AuthExpired")
+        } catch (_: Pan115Exception.AuthExpired) {
+            // Expected
+        }
+    }
+
+    @Test
+    fun fetchFreshOriginalStream_corruptChromePayloadFallsBackToAndroidEndpoint() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when {
+                    request.path?.startsWith("/chrome/downurl") == true ->
+                        // Malformed Base64/encrypted payload that previously crashed before fallback
+                        MockResponse().setBody("""{"state":true,"data":"!!!not-valid-base64!!!"}""")
+                    request.path?.startsWith("/android/downurl") == true ->
+                        MockResponse().setBody("""{"state":false,"errno":50001,"error":"fallback reached"}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val paths = mutableListOf<String>()
+        val originalDispatcher = server.dispatcher
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                paths += request.path.orEmpty()
+                return originalDispatcher.dispatch(request)
+            }
+        }
+
+        try {
+            api.fetchFreshOriginalStream("pc_bad")
+            fail("Expected ApiError after both endpoints failed")
+        } catch (_: Pan115Exception.ApiError) {
+            // Expected
+        }
+        assertTrue("Chrome endpoint must be attempted first", paths.any { it.startsWith("/chrome/downurl") })
+        assertTrue("Android fallback must execute after malformed chrome payload", paths.any { it.startsWith("/android/downurl") })
+    }
 }

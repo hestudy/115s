@@ -38,7 +38,11 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,6 +53,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.pan115.player.data.update.ApkInstallLaunchResult
 import com.pan115.player.data.update.ApkInstaller
 import com.pan115.player.data.update.AppReleaseInfo
@@ -76,12 +83,27 @@ fun LiquidUpdateDialogOverlay(
     onInstallError: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val dialogState = uiState.dialogState
     val isVisible = dialogState != UpdateDialogState.Hidden
     val dismissible = dialogState !is UpdateDialogState.Downloading && dialogState !is UpdateDialogState.Verifying
+    var permissionRefreshTick by remember { mutableIntStateOf(0) }
 
-    BackHandler(enabled = isVisible && dismissible) {
-        onDismiss()
+    DisposableEffect(lifecycleOwner, isVisible) {
+        if (!isVisible) return@DisposableEffect onDispose {}
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                permissionRefreshTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    BackHandler(enabled = isVisible) {
+        if (dismissible) {
+            onDismiss()
+        }
     }
 
     AnimatedVisibility(
@@ -241,8 +263,10 @@ fun LiquidUpdateDialogOverlay(
                             }
 
                             is UpdateDialogState.ReadyToInstall -> {
-                                val needsPermission = dialogState.needsPermissionPrompt &&
-                                    !ApkInstaller.canRequestPackageInstalls(context)
+                                val canInstall = remember(permissionRefreshTick) {
+                                    ApkInstaller.canRequestPackageInstalls(context)
+                                }
+                                val needsPermission = dialogState.needsPermissionPrompt && !canInstall
                                 UpdateHeaderRow(
                                     title = "下载并校验完成",
                                     badge = dialogState.release.tagName,

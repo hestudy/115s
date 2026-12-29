@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.pan115.player.core.util.QrCodeGenerator
 import com.pan115.player.data.model.LoginApp
+import com.pan115.player.data.model.Pan115Exception
 import com.pan115.player.data.model.QrCodeSession
 import com.pan115.player.data.repository.Pan115Repository
 import kotlinx.coroutines.CancellationException
@@ -47,6 +48,8 @@ class LoginViewModel(
     val uiState: StateFlow<LoginUiState> = _uiState.asStateFlow()
 
     private var qrPollingJob: Job? = null
+    private var webLoginJob: Job? = null
+    private var activeSession: QrCodeSession? = null
 
     init {
         startNewQrSession()
@@ -58,6 +61,7 @@ class LoginViewModel(
 
     fun startNewQrSession() {
         qrPollingJob?.cancel()
+        activeSession = null
         qrPollingJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -82,6 +86,7 @@ class LoginViewModel(
                 return@launch
             }
 
+            activeSession = session
             val bitmap = withContext(Dispatchers.Default) {
                 QrCodeGenerator.generate(session.qrcodeContent, sizePx = 720)
             }
@@ -99,13 +104,39 @@ class LoginViewModel(
         }
     }
 
+    fun resumePollingIfNeeded() {
+        val state = _uiState.value
+        if (state.isLoggedIn || qrPollingJob?.isActive == true) return
+        if (state.qrPhase == QrUiPhase.EXPIRED || state.qrPhase == QrUiPhase.ERROR) {
+            startNewQrSession()
+            return
+        }
+        val session = activeSession
+        if (session != null && (state.qrPhase == QrUiPhase.WAITING_SCAN || state.qrPhase == QrUiPhase.SCANNED_CONFIRM)) {
+            qrPollingJob = viewModelScope.launch {
+                pollUntilDone(session)
+            }
+        } else if (session == null && state.qrPhase == QrUiPhase.LOADING) {
+            startNewQrSession()
+        }
+    }
+
     private suspend fun pollUntilDone(session: QrCodeSession) {
         while (viewModelScope.coroutineContext.isActive) {
             val status = try {
                 repository.pollQrStatus(session)
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Pan115Exception.ApiError) {
+                _uiState.update {
+                    it.copy(
+                        qrPhase = QrUiPhase.ERROR,
+                        statusMessage = "二维码状态异常，请点击刷新",
+                        errorMessage = e.message
+                    )
+                }
+                return
+            } catch (_: Exception) {
                 delay(1500L)
                 continue
             }
@@ -199,8 +230,9 @@ class LoginViewModel(
             return
         }
 
+        if (webLoginJob?.isActive == true || _uiState.value.isLoggedIn) return
         qrPollingJob?.cancel()
-        viewModelScope.launch {
+        webLoginJob = viewModelScope.launch {
             _uiState.update { it.copy(qrPhase = QrUiPhase.LOGGING_IN, errorMessage = null) }
             try {
                 repository.saveWebViewCredential(
@@ -228,6 +260,7 @@ class LoginViewModel(
 
     override fun onCleared() {
         qrPollingJob?.cancel()
+        webLoginJob?.cancel()
         super.onCleared()
     }
 

@@ -121,16 +121,46 @@ interface PlaybackHistoryDao {
 
     @Query("DELETE FROM playback_history WHERE pickCode = :pickCode")
     suspend fun delete(pickCode: String)
+
+    @Query("DELETE FROM playback_history")
+    suspend fun clearAll()
+}
+
+@Entity(tableName = "cached_folder_meta")
+data class CachedFolderMetaEntity(
+    @PrimaryKey val cid: String,
+    val totalCount: Int,
+    val fetchedOffset: Int,
+    val hasMore: Boolean,
+    val sortOrder: String,
+    val sortAscending: Boolean,
+    val updatedAtMs: Long
+)
+
+@Dao
+interface FolderMetaDao {
+    @Query("SELECT * FROM cached_folder_meta WHERE cid = :cid LIMIT 1")
+    suspend fun getByCid(cid: String): CachedFolderMetaEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(meta: CachedFolderMetaEntity)
+
+    @Query("DELETE FROM cached_folder_meta WHERE cid = :cid")
+    suspend fun deleteByCid(cid: String)
+
+    @Query("DELETE FROM cached_folder_meta")
+    suspend fun clearAll()
 }
 
 @Database(
-    entities = [CachedCloudItemEntity::class, PlaybackHistoryEntity::class],
-    version = 1,
+    entities = [CachedCloudItemEntity::class, PlaybackHistoryEntity::class, CachedFolderMetaEntity::class],
+    version = 2,
     exportSchema = false
 )
 abstract class Pan115Database : RoomDatabase() {
     abstract fun cloudItemDao(): CloudItemDao
     abstract fun playbackHistoryDao(): PlaybackHistoryDao
+    abstract fun folderMetaDao(): FolderMetaDao
 
     companion object {
         fun create(context: Context): Pan115Database =

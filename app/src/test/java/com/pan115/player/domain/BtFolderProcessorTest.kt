@@ -103,4 +103,21 @@ class BtFolderProcessorTest {
         assertEquals("08:05", BtFolderProcessor.formatDurationSeconds(485))
         assertEquals("00:00", BtFolderProcessor.formatTimeMs(0))
     }
+
+    @Test
+    fun naturalNameSort_ordersEpisodesHumanNaturally() {
+        val episodes = listOf(
+            makeItem("e10", "Show.EP10.2160p.mkv", sizeMb = 5000, isVideo = true),
+            makeItem("e2", "Show.EP2.2160p.mkv", sizeMb = 5000, isVideo = true),
+            makeItem("e1", "Show.EP1.2160p.mkv", sizeMb = 5000, isVideo = true),
+            makeItem("e12", "Show.EP12.2160p.mkv", sizeMb = 5000, isVideo = true)
+        )
+
+        val sorted = BtFolderProcessor.processFolderItems(
+            episodes,
+            UserSettings(sortOrder = FileSortOrder.FILE_NAME, sortAscending = true)
+        )
+
+        assertEquals(listOf("e1", "e2", "e10", "e12"), sorted.map { it.id })
+    }
 }

@@ -2,9 +2,13 @@ package com.pan115.player.data.repository
 
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
+import android.webkit.CookieManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import com.pan115.player.data.local.CachedCloudItemEntity
+import com.pan115.player.data.local.CachedFolderMetaEntity
 import com.pan115.player.data.local.CoverCacheManager
 import com.pan115.player.data.local.Pan115Database
 import com.pan115.player.data.local.PlaybackHistoryEntity
@@ -94,6 +98,23 @@ class Pan115Repository(
     override suspend fun logout() {
         sessionStore.clearCredential()
         database.cloudItemDao().clearAll()
+        database.folderMetaDao().clearAll()
+        database.playbackHistoryDao().clearAll()
+        coverCache.clearCache()
+        clearWebViewCookies()
+    }
+
+    suspend fun clearExpiredSession() {
+        sessionStore.clearCredential()
+        clearWebViewCookies()
+    }
+
+    private fun clearWebViewCookies() {
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.removeAllCookies(null)
+            cm.flush()
+        }
     }
 
     override suspend fun updateSettings(transform: (UserSettings) -> UserSettings) {
@@ -114,6 +135,29 @@ class Pan115Repository(
         }
     }
 
+    override suspend fun getCachedFolderSnapshot(cid: String): CachedFolderSnapshot? {
+        val items = getCachedFolderItems(cid)
+        if (items.isEmpty()) return null
+        val meta = database.folderMetaDao().getByCid(cid)
+        return if (meta != null) {
+            CachedFolderSnapshot(
+                items = items,
+                totalCount = meta.totalCount.coerceAtLeast(items.size),
+                fetchedOffset = meta.fetchedOffset.coerceAtLeast(items.size),
+                hasMore = meta.hasMore,
+                sortOrder = FileSortOrder.entries.firstOrNull { it.apiValue == meta.sortOrder },
+                sortAscending = meta.sortAscending
+            )
+        } else {
+            CachedFolderSnapshot(
+                items = items,
+                totalCount = items.size,
+                fetchedOffset = items.size,
+                hasMore = false
+            )
+        }
+    }
+
     override suspend fun fetchFolderPage(
         cid: String,
         offset: Int,
@@ -128,6 +172,17 @@ class Pan115Repository(
         }
         database.cloudItemDao().upsertAll(
             page.items.map { CachedCloudItemEntity.fromDomain(it, now) }
+        )
+        database.folderMetaDao().upsert(
+            CachedFolderMetaEntity(
+                cid = cid,
+                totalCount = page.totalCount,
+                fetchedOffset = offset + page.items.size,
+                hasMore = page.hasMore,
+                sortOrder = order.apiValue,
+                sortAscending = asc,
+                updatedAtMs = now
+            )
         )
 
         return page.copy(items = enrichWithLocalState(page.items))
@@ -182,10 +237,14 @@ class Pan115Repository(
         return page.copy(items = enrichWithLocalState(page.items))
     }
 
+    override suspend fun refreshItemsLocalState(items: List<CloudItem>): List<CloudItem> =
+        enrichWithLocalState(items)
+
     private suspend fun enrichWithLocalState(items: List<CloudItem>): List<CloudItem> {
         if (items.isEmpty()) return emptyList()
         val historyMap = database.playbackHistoryDao().getAll().associateBy { it.pickCode }
         return items.map { item ->
+            if (item.isDirectory) return@map item
             val localCover = coverCache.getCachedCoverFile(item.coverCacheKey)?.absolutePath
             val hist = historyMap[item.pickCode]
             item.copy(
@@ -220,6 +279,100 @@ class Pan115Repository(
 
     override fun getLocalCoverPath(cacheKey: String): String? =
         coverCache.getCachedCoverFile(cacheKey)?.absolutePath
+
+    override fun getCachedPreviewFrames(cacheKey: String): List<String> =
+        coverCache.getCachedPreviewFrames(cacheKey).map { it.absolutePath }
+
+    override suspend fun resolveCardPreviewStream(pickCode: String): VideoStreamSource? {
+        if (pickCode.isBlank()) return null
+        return api.fetchCardPreviewStream(pickCode)
+    }
+
+    override suspend fun resolveOriginalPreviewStream(pickCode: String): VideoStreamSource? {
+        if (pickCode.isBlank()) return null
+        return try {
+            api.fetchFreshOriginalStream(pickCode)
+        } catch (e: com.pan115.player.data.model.Pan115Exception.RiskControlRequired) {
+            throw e
+        } catch (e: com.pan115.player.data.model.Pan115Exception.AuthExpired) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Extracts up to 5 evenly-spaced preview keyframes over HTTP Range for untranscoded BT videos,
+     * streaming cached local file paths via [onFrameReady] as each frame completes so playback
+     * starts immediately on frame 1 and subsequent long-presses hit disk in 0ms.
+     */
+    override suspend fun extractCardPreviewFrames(
+        item: CloudItem,
+        stream: VideoStreamSource,
+        onFrameReady: (List<String>) -> Unit
+    ): List<String> = withContext(Dispatchers.IO) {
+        val existing = coverCache.getCachedPreviewFrames(item.coverCacheKey).map { it.absolutePath }
+        if (existing.size >= 3) {
+            onFrameReady(existing)
+            return@withContext existing
+        }
+
+        val retriever = MediaMetadataRetriever()
+        val collected = mutableListOf<String>()
+        var savedCoverFromPreview = coverCache.getCachedCoverFile(item.coverCacheKey) != null
+        try {
+            retriever.setDataSource(stream.url, stream.headers)
+            val metaDurationSec = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.div(1000L)
+                ?: 0L
+            val totalSec = maxOf(item.durationSeconds, metaDurationSec)
+            val sampleSeconds = computePreviewSampleSeconds(totalSec)
+
+            for ((idx, sec) in sampleSeconds.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                val raw = try {
+                    retriever.getFrameAtTime(sec * 1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+
+                val scaled = scaleCoverBitmap(raw, 360)
+                if (scaled !== raw) raw.recycle()
+                try {
+                    val savedFile = coverCache.savePreviewFrame(item.coverCacheKey, idx, scaled)
+                    if (savedFile != null) {
+                        collected += savedFile.absolutePath
+                        if (!savedCoverFromPreview && !isDarkFrame(scaled)) {
+                            coverCache.saveBitmapCover(item.coverCacheKey, scaled)
+                            savedCoverFromPreview = true
+                        }
+                        onFrameReady(collected.toList())
+                    }
+                } finally {
+                    if (!scaled.isRecycled) scaled.recycle()
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        } finally {
+            runCatching { retriever.release() }
+        }
+        collected.toList()
+    }
+
+    private fun computePreviewSampleSeconds(totalSec: Long): List<Long> {
+        if (totalSec <= 0L) {
+            return listOf(12L, 45L, 120L, 240L, 420L)
+        }
+        if (totalSec < 20L) {
+            return listOf(1L, totalSec / 3L, (totalSec * 2L) / 3L, (totalSec - 1L).coerceAtLeast(1L)).distinct()
+        }
+        val fractions = listOf(0.12, 0.29, 0.47, 0.65, 0.82)
+        return fractions.map { f -> (totalSec * f).toLong().coerceIn(2L, (totalSec - 2L).coerceAtLeast(2L)) }.distinct()
+    }
 
     /**
      * Generates and permanently caches a real local cover for a 115 video strictly by extracting
@@ -350,6 +503,10 @@ class Pan115Repository(
 
     override suspend fun deletePlaybackHistory(pickCode: String) {
         database.playbackHistoryDao().delete(pickCode)
+    }
+
+    override suspend fun clearPlaybackHistory() {
+        database.playbackHistoryDao().clearAll()
     }
 
     override fun getCoverCacheStats(): Pair<Int, Long> = coverCache.getCacheStats()

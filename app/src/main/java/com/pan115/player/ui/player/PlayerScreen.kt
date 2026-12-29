@@ -71,10 +71,14 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.ScreenRotation
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -93,10 +97,12 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -123,13 +129,20 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -137,6 +150,8 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.CaptionStyleCompat
+import androidx.media3.ui.SubtitleView
 import com.pan115.player.domain.BoostSpeedHelper
 import com.pan115.player.domain.BtFolderProcessor
 import com.pan115.player.ui.common.RiskControlWebDialog
@@ -156,6 +171,7 @@ import com.pan115.player.ui.theme.TextSecondary
 import com.pan115.player.ui.theme.VipAmber
 import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -164,6 +180,14 @@ enum class PlayerAspectMode(val label: String) {
     FILL("铺满"),
     RATIO_16_9("16:9")
 }
+
+data class MediaTrackOption(
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val label: String,
+    val detail: String,
+    val isSelected: Boolean
+)
 
 sealed interface GestureHudFeedback {
     data class Brightness(val fraction: Float) : GestureHudFeedback
@@ -181,11 +205,21 @@ private enum class DragGestureAxis {
 fun PlayerScreen(
     viewModel: PlayerViewModel,
     mediaOkHttpClient: OkHttpClient,
+    isInPipMode: Boolean = false,
+    canEnterPip: Boolean = false,
+    pipToggleActionToken: Int = 0,
+    onEnterPip: (Float, Boolean) -> Unit = { _, _ -> },
+    onUpdatePipParams: (Float, Boolean) -> Unit = { _, _ -> },
+    hasPreviousEpisode: Boolean = false,
+    hasNextEpisode: Boolean = false,
+    onPreviousEpisode: () -> Unit = {},
+    onNextEpisode: () -> Unit = {},
     onBack: () -> Unit,
     onRequireLogin: () -> Unit
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
@@ -197,6 +231,7 @@ fun PlayerScreen(
     var showLockOrb by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
     var isBuffering by remember { mutableStateOf(true) }
+    var isPlaybackEnded by remember { mutableStateOf(false) }
     var currentPosMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(uiState.request.durationSeconds * 1000L) }
     var bufferedPosMs by remember { mutableLongStateOf(0L) }
@@ -216,10 +251,15 @@ fun PlayerScreen(
     var resumePromptMs by remember { mutableStateOf<Long?>(null) }
     var showQualityMenu by remember { mutableStateOf(false) }
     var showSpeedMenu by remember { mutableStateOf(false) }
+    var showTrackMenu by remember { mutableStateOf(false) }
+    var audioTracks by remember { mutableStateOf<List<MediaTrackOption>>(emptyList()) }
+    var subtitleTracks by remember { mutableStateOf<List<MediaTrackOption>>(emptyList()) }
+    var subtitlesDisabled by remember { mutableStateOf(false) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var autoCoverCaptured by remember { mutableStateOf(uiState.hasLocalCover) }
 
     val mainTextureViewRef = remember { mutableStateOf<TextureView?>(null) }
+    val subtitleViewRef = remember { mutableStateOf<SubtitleView?>(null) }
 
     val previewEngine = remember(context) {
         RealTimeFramePreviewEngine(context, mediaOkHttpClient, scope)
@@ -228,31 +268,23 @@ fun PlayerScreen(
     val fallbackPreviewBitmap by previewEngine.fallbackBitmap.collectAsState()
     val isPreviewReady by previewEngine.isFrameReady.collectAsState()
 
-    // Intercept system Back so open menus close cleanly and locked screen prevents accidental exit
-    BackHandler(enabled = showSpeedMenu || showQualityMenu || isScreenLocked) {
+    // Intercept system Back: close open menus, guard locked screen, or return to Browser instead of exiting the app
+    val pendingExitRef = remember { mutableStateOf<() -> Unit>(onBack) }
+    BackHandler(enabled = true) {
         when {
             showSpeedMenu -> showSpeedMenu = false
             showQualityMenu -> showQualityMenu = false
+            showTrackMenu -> showTrackMenu = false
             isScreenLocked -> {
                 showLockOrb = true
                 gestureFeedback = GestureHudFeedback.Notice("屏幕已锁定，轻触左侧锁图标解锁")
             }
+            else -> pendingExitRef.value()
         }
     }
 
-    DisposableEffect(activity) {
-        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val insetsController = activity?.window?.let {
-            WindowCompat.getInsetsController(it, it.decorView)
-        }
-        insetsController?.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        insetsController?.hide(WindowInsetsCompat.Type.systemBars())
-
+    DisposableEffect(previewEngine) {
         onDispose {
-            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            insetsController?.show(WindowInsetsCompat.Type.systemBars())
             previewEngine.release()
         }
     }
@@ -300,11 +332,24 @@ fun PlayerScreen(
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
         ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
             .build()
             .apply {
+                if (subtitlesDisabled) {
+                    trackSelectionParameters = trackSelectionParameters
+                        .buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                        .build()
+                }
                 val itemBuilder = MediaItem.Builder().setUri(Uri.parse(activeStream.url))
                 if (activeStream.isHls) {
                     itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -319,15 +364,102 @@ fun PlayerScreen(
             }
     }
 
+    LaunchedEffect(pipToggleActionToken) {
+        if (pipToggleActionToken > 0) {
+            exoPlayer?.let { p ->
+                if (p.playbackState == Player.STATE_ENDED) {
+                    p.seekTo(0L)
+                    p.play()
+                } else if (p.isPlaying) {
+                    p.pause()
+                } else {
+                    p.play()
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(isInPipMode, isPlaying, videoAspectRatio) {
+        if (isInPipMode) {
+            onUpdatePipParams(videoAspectRatio, isPlaying)
+        }
+    }
+
+    val flushCurrentProgress: () -> Unit = {
+        exoPlayer?.let { player ->
+            val finalPos = player.currentPosition.coerceAtLeast(0L)
+            val finalDur = if (player.duration != C.TIME_UNSET) player.duration else durationMs
+            if (finalPos > 0L) {
+                viewModel.saveProgress(finalPos, finalDur)
+            }
+        }
+    }
+
+    val exitPlayer: () -> Unit = {
+        flushCurrentProgress()
+        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        onBack()
+    }
+    pendingExitRef.value = exitPlayer
+
+    // Pause cleanly & persist playback progress when app goes to background:
+    // - ON_PAUSE checks activity.isInPictureInPictureMode live (never stale Compose state) so entering PiP keeps playing.
+    // - ON_STOP ALWAYS pauses so dismissing a PiP window never leaks invisible background audio.
+    // - ON_RESUME re-applies immersive system bars when returning from background.
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    flushCurrentProgress()
+                    if (activity?.isInPictureInPictureMode != true) {
+                        exoPlayer?.pause()
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    flushCurrentProgress()
+                    exoPlayer?.pause()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (activity?.isInPictureInPictureMode != true) {
+                        activity?.window?.let { win ->
+                            WindowCompat.getInsetsController(win, win.decorView)
+                                .hide(WindowInsetsCompat.Type.systemBars())
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     DisposableEffect(exoPlayer) {
         val player = exoPlayer ?: return@DisposableEffect onDispose {}
+        isPlaybackEnded = false
+        playbackError = null
+        isBuffering = true
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 isBuffering = state == Player.STATE_BUFFERING
+                isPlaybackEnded = state == Player.STATE_ENDED
                 if (state == Player.STATE_READY) {
                     playbackError = null
                     if (player.duration != C.TIME_UNSET && player.duration > 0L) {
                         durationMs = player.duration
+                    }
+                } else if (state == Player.STATE_ENDED) {
+                    val finalDur = if (player.duration != C.TIME_UNSET && player.duration > 0L) {
+                        player.duration
+                    } else {
+                        durationMs
+                    }
+                    if (finalDur > 0L) {
+                        currentPosMs = finalDur
+                        viewModel.saveProgress(finalDur, finalDur)
+                    }
+                    if (!isScreenLocked && !isInPipMode) {
+                        showControls = true
                     }
                 }
             }
@@ -343,6 +475,17 @@ fun PlayerScreen(
                 }
             }
 
+            override fun onCues(cueGroup: CueGroup) {
+                subtitleViewRef.value?.setCues(cueGroup.cues)
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                audioTracks = extractTrackOptions(tracks, C.TRACK_TYPE_AUDIO)
+                subtitleTracks = extractTrackOptions(tracks, C.TRACK_TYPE_TEXT)
+                subtitlesDisabled = player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT) ||
+                    subtitleTracks.none { it.isSelected }
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 val httpCause = generateSequence<Throwable>(error) { it.cause }
                     .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
@@ -350,7 +493,9 @@ fun PlayerScreen(
                 if (httpCause != null) {
                     val handled = viewModel.handleHttpPlaybackError(httpCause.responseCode, player.currentPosition)
                     if (handled) {
-                        playbackError = "直链已过期，正在自动续签..."
+                        playbackError = null
+                        isBuffering = true
+                        gestureFeedback = GestureHudFeedback.Notice("直链已过期，正在自动续签...")
                         return
                     }
                 }
@@ -359,6 +504,11 @@ fun PlayerScreen(
         }
         player.addListener(listener)
         mainTextureViewRef.value?.let { player.setVideoTextureView(it) }
+        subtitleViewRef.value?.setCues(player.currentCues.cues)
+        audioTracks = extractTrackOptions(player.currentTracks, C.TRACK_TYPE_AUDIO)
+        subtitleTracks = extractTrackOptions(player.currentTracks, C.TRACK_TYPE_TEXT)
+        subtitlesDisabled = player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT) ||
+            subtitleTracks.none { it.isSelected }
 
         onDispose {
             val finalPos = player.currentPosition.coerceAtLeast(0L)
@@ -399,10 +549,10 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(showControls, isPlaying, isScrubbing, showQualityMenu, showSpeedMenu, isScreenLocked) {
+    LaunchedEffect(showControls, isPlaying, isScrubbing, showQualityMenu, showSpeedMenu, showTrackMenu, isScreenLocked) {
         if (isScreenLocked) {
             showControls = false
-        } else if (showControls && isPlaying && !isScrubbing && !showQualityMenu && !showSpeedMenu) {
+        } else if (showControls && isPlaying && !isScrubbing && !showQualityMenu && !showSpeedMenu && !showTrackMenu) {
             delay(4000L)
             showControls = false
         }
@@ -429,21 +579,28 @@ fun PlayerScreen(
             .onSizeChanged { containerSize = it }
             .testTag("player_root")
     ) {
-        // 1. Main Video TextureView Layer (bounded by BOTH width & height in portrait & landscape)
+        // 1. Main Video TextureView Layer (uniform FIT / RATIO_16_9 / center-crop FILL with zero aspect distortion)
         BoxWithConstraints(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds(),
             contentAlignment = Alignment.Center
         ) {
             val containerW = maxWidth
             val containerH = maxHeight
             val containerRatio = if (containerH.value > 0f) containerW.value / containerH.value else 16f / 9f
+            val naturalRatio = videoAspectRatio.coerceIn(0.4f, 3.0f)
             val targetRatio = when (aspectMode) {
-                PlayerAspectMode.FIT -> videoAspectRatio.coerceIn(0.4f, 3.0f)
+                PlayerAspectMode.FIT -> naturalRatio
                 PlayerAspectMode.RATIO_16_9 -> 16f / 9f
-                PlayerAspectMode.FILL -> containerRatio
+                PlayerAspectMode.FILL -> naturalRatio
             }
             val videoModifier = if (aspectMode == PlayerAspectMode.FILL) {
-                Modifier.fillMaxSize()
+                if (containerRatio > targetRatio) {
+                    Modifier.size(width = containerW, height = containerW / targetRatio)
+                } else {
+                    Modifier.size(width = containerH * targetRatio, height = containerH)
+                }
             } else if (containerRatio > targetRatio) {
                 Modifier.size(width = containerH * targetRatio, height = containerH)
             } else {
@@ -467,20 +624,49 @@ fun PlayerScreen(
                     exoPlayer?.setVideoTextureView(tv)
                 }
             )
+
+            // Embedded MKV / HLS subtitle rendering layer (SRT/ASS/PGS/WebVTT)
+            AndroidView(
+                modifier = videoModifier,
+                factory = { ctx ->
+                    SubtitleView(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        setStyle(
+                            CaptionStyleCompat(
+                                android.graphics.Color.WHITE,
+                                android.graphics.Color.TRANSPARENT,
+                                android.graphics.Color.TRANSPARENT,
+                                CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                                android.graphics.Color.argb(220, 0, 0, 0),
+                                null
+                            )
+                        )
+                        setApplyEmbeddedStyles(true)
+                        setApplyEmbeddedFontSizes(true)
+                        setBottomPaddingFraction(0.06f)
+                        subtitleViewRef.value = this
+                        exoPlayer?.let { setCues(it.currentCues.cues) }
+                    }
+                },
+                update = { sv ->
+                    subtitleViewRef.value = sv
+                }
+            )
         }
 
-        // 2. Unified Gesture Surface Layer (Respects Screen Lock)
+        // 2. Unified Gesture Surface Layer (Respects Screen Lock; reads volatile state via rememberUpdatedState so active drags never abort)
+        val latestDurationMs by rememberUpdatedState(durationMs)
+        val latestContainerSize by rememberUpdatedState(containerSize)
+        val latestLongPressBoostSpeed by rememberUpdatedState(uiState.longPressBoostSpeed)
+        val latestPlaybackSpeed by rememberUpdatedState(playbackSpeed)
+        val latestIsScreenLocked by rememberUpdatedState(isScreenLocked)
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(
-                    exoPlayer,
-                    durationMs,
-                    containerSize,
-                    uiState.longPressBoostSpeed,
-                    playbackSpeed,
-                    isScreenLocked
-                ) {
+                .pointerInput(exoPlayer) {
                     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
                     val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
                     val touchSlop = viewConfiguration.touchSlop
@@ -490,7 +676,7 @@ fun PlayerScreen(
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val downPos = down.position
-                        if (isScreenLocked) {
+                        if (latestIsScreenLocked) {
                             var moved = false
                             while (true) {
                                 val ev = awaitPointerEvent()
@@ -542,7 +728,7 @@ fun PlayerScreen(
                         if (!releasedEarly && !movedBeyondSlop) {
                             val player = exoPlayer
                             if (player != null) {
-                                val baseBoost = uiState.longPressBoostSpeed
+                                val baseBoost = latestLongPressBoostSpeed
                                 var currentBoost = baseBoost
                                 val wasPlayingBefore = player.isPlaying
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -575,7 +761,7 @@ fun PlayerScreen(
                                     }
                                 } finally {
                                     isLongPressBoosting = false
-                                    player.playbackParameters = PlaybackParameters(playbackSpeed)
+                                    player.playbackParameters = PlaybackParameters(latestPlaybackSpeed)
                                     if (!wasPlayingBefore) player.pause()
                                 }
                             }
@@ -587,7 +773,7 @@ fun PlayerScreen(
                                 scrubTargetMs = scrubOriginMs
                                 isScrubbing = true
                                 DragGestureAxis.HORIZONTAL_SEEK
-                            } else if (downPos.x < containerSize.width / 2f) {
+                            } else if (downPos.x < latestContainerSize.width / 2f) {
                                 DragGestureAxis.VERTICAL_BRIGHTNESS
                             } else {
                                 DragGestureAxis.VERTICAL_VOLUME
@@ -611,17 +797,18 @@ fun PlayerScreen(
 
                                     when (axis) {
                                         DragGestureAxis.HORIZONTAL_SEEK -> {
-                                            if (durationMs > 0L) {
-                                                val spanMs = (durationMs * 0.08).toLong().coerceIn(45_000L, 300_000L)
-                                                val widthPx = containerSize.width.coerceAtLeast(1).toFloat()
+                                            val dur = latestDurationMs
+                                            if (dur > 0L) {
+                                                val spanMs = (dur * 0.08).toLong().coerceIn(45_000L, 300_000L)
+                                                val widthPx = latestContainerSize.width.coerceAtLeast(1).toFloat()
                                                 val deltaMs = ((dragAccumX / widthPx) * spanMs).toLong()
-                                                val target = (scrubOriginMs + deltaMs).coerceIn(0L, durationMs)
+                                                val target = (scrubOriginMs + deltaMs).coerceIn(0L, dur)
                                                 scrubTargetMs = target
                                                 previewEngine.requestPreviewFrame(target)
                                             }
                                         }
                                         DragGestureAxis.VERTICAL_BRIGHTNESS -> {
-                                            val heightPx = containerSize.height.coerceAtLeast(1).toFloat()
+                                            val heightPx = latestContainerSize.height.coerceAtLeast(1).toFloat()
                                             val deltaRatio = -dragAccumY / (heightPx * 0.7f)
                                             val next = (initialBrightness + deltaRatio).coerceIn(0.05f, 1.0f)
                                             activity?.window?.let { win ->
@@ -632,7 +819,7 @@ fun PlayerScreen(
                                             gestureFeedback = GestureHudFeedback.Brightness(next)
                                         }
                                         DragGestureAxis.VERTICAL_VOLUME -> {
-                                            val heightPx = containerSize.height.coerceAtLeast(1).toFloat()
+                                            val heightPx = latestContainerSize.height.coerceAtLeast(1).toFloat()
                                             val deltaRatio = -dragAccumY / (heightPx * 0.7f)
                                             val smoothFraction = ((initialVolume.toFloat() / maxVolume.toFloat()) + deltaRatio)
                                                 .coerceIn(0f, 1f)
@@ -664,21 +851,29 @@ fun PlayerScreen(
                                 }
                                 val player = exoPlayer
                                 if (player != null) {
-                                    val width = containerSize.width.coerceAtLeast(1)
+                                    val width = latestContainerSize.width.coerceAtLeast(1)
                                     if (secondDown.position.x < width * 0.35f) {
                                         val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
                                         player.seekTo(target)
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         gestureFeedback = GestureHudFeedback.SeekJump(-10)
                                     } else if (secondDown.position.x > width * 0.65f) {
-                                        val maxDur = if (durationMs > 0L) durationMs else Long.MAX_VALUE
+                                        val dur = latestDurationMs
+                                        val maxDur = if (dur > 0L) dur else Long.MAX_VALUE
                                         val target = (player.currentPosition + 10_000L).coerceAtMost(maxDur)
                                         player.seekTo(target)
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         gestureFeedback = GestureHudFeedback.SeekJump(10)
                                     } else {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        if (player.isPlaying) player.pause() else player.play()
+                                        if (player.playbackState == Player.STATE_ENDED) {
+                                            player.seekTo(0L)
+                                            player.play()
+                                        } else if (player.isPlaying) {
+                                            player.pause()
+                                        } else {
+                                            player.play()
+                                        }
                                     }
                                 }
                             } else {
@@ -689,7 +884,8 @@ fun PlayerScreen(
                 }
         )
 
-        // 3. Full Liquid Glass Cinema HUD Overlay Layer
+        // 3. Full Liquid Glass Cinema HUD Overlay Layer (auto-hidden inside Picture-in-Picture window)
+        if (!isInPipMode) {
         val mediaMetaSubtitle = remember(uiState.activeStream, uiState.request.sizeBytes, aspectMode) {
             buildList {
                 uiState.activeStream?.label?.takeIf { it.isNotBlank() }?.let { add(it) }
@@ -711,6 +907,7 @@ fun PlayerScreen(
             isScreenLocked = isScreenLocked,
             showLockOrb = showLockOrb,
             isPlaying = isPlaying,
+            isPlaybackEnded = isPlaybackEnded,
             isBuffering = isBuffering,
             isLoadingStream = uiState.isLoading,
             displayError = uiState.errorMessage ?: playbackError,
@@ -731,7 +928,26 @@ fun PlayerScreen(
             resumePromptMs = resumePromptMs,
             showSpeedMenu = showSpeedMenu,
             showQualityMenu = showQualityMenu,
-            onBack = onBack,
+            showTrackMenu = showTrackMenu,
+            audioTracks = audioTracks,
+            subtitleTracks = subtitleTracks,
+            subtitlesDisabled = subtitlesDisabled,
+            canEnterPip = canEnterPip,
+            hasPreviousEpisode = hasPreviousEpisode,
+            hasNextEpisode = hasNextEpisode,
+            onBack = exitPlayer,
+            onEnterPip = {
+                showControls = false
+                onEnterPip(videoAspectRatio, isPlaying)
+            },
+            onPreviousEpisode = {
+                flushCurrentProgress()
+                onPreviousEpisode()
+            },
+            onNextEpisode = {
+                flushCurrentProgress()
+                onNextEpisode()
+            },
             onToggleLock = {
                 isScreenLocked = !isScreenLocked
                 if (isScreenLocked) {
@@ -766,7 +982,14 @@ fun PlayerScreen(
             },
             onTogglePlayPause = {
                 exoPlayer?.let { p ->
-                    if (p.isPlaying) p.pause() else p.play()
+                    if (p.playbackState == Player.STATE_ENDED) {
+                        p.seekTo(0L)
+                        p.play()
+                    } else if (p.isPlaying) {
+                        p.pause()
+                    } else {
+                        p.play()
+                    }
                 }
             },
             onSeekByMs = { deltaMs ->
@@ -806,16 +1029,59 @@ fun PlayerScreen(
             onSelectLongPressBoostSpeed = viewModel::updateLongPressBoostSpeed,
             onOpenQualityMenu = { showQualityMenu = true },
             onDismissQualityMenu = { showQualityMenu = false },
+            onOpenTrackMenu = { showTrackMenu = true },
+            onDismissTrackMenu = { showTrackMenu = false },
+            onSelectAudioTrack = { option ->
+                exoPlayer?.let { player ->
+                    val group = player.currentTracks.groups.getOrNull(option.groupIndex)
+                    if (group != null && group.type == C.TRACK_TYPE_AUDIO && option.trackIndex in 0 until group.length) {
+                        player.trackSelectionParameters = player.trackSelectionParameters
+                            .buildUpon()
+                            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
+                            .build()
+                        gestureFeedback = GestureHudFeedback.Notice("音轨：${option.label}")
+                    }
+                }
+                showTrackMenu = false
+            },
+            onSelectSubtitleTrack = { option ->
+                exoPlayer?.let { player ->
+                    val builder = player.trackSelectionParameters.buildUpon()
+                    if (option == null) {
+                        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                        subtitlesDisabled = true
+                        subtitleViewRef.value?.setCues(emptyList())
+                        gestureFeedback = GestureHudFeedback.Notice("已关闭字幕")
+                    } else {
+                        val group = player.currentTracks.groups.getOrNull(option.groupIndex)
+                        if (group != null && group.type == C.TRACK_TYPE_TEXT && option.trackIndex in 0 until group.length) {
+                            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                            builder.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
+                            subtitlesDisabled = false
+                            gestureFeedback = GestureHudFeedback.Notice("字幕：${option.label}")
+                        }
+                    }
+                    player.trackSelectionParameters = builder.build()
+                }
+                showTrackMenu = false
+            },
             onSelectStream = { stream ->
                 showQualityMenu = false
                 if (stream.id != uiState.activeStream?.id) {
+                    playbackError = null
+                    isBuffering = true
                     viewModel.switchStream(stream, currentPosMs)
                 }
             },
-            onRetryLoad = { viewModel.loadVideo() },
+            onRetryLoad = {
+                playbackError = null
+                isBuffering = true
+                viewModel.loadVideo()
+            },
             onAttachPreviewTexture = { tv -> previewEngine.attachTextureView(tv) },
             onDetachPreviewTexture = { previewEngine.attachTextureView(null) }
         )
+        }
     }
 
     uiState.riskControlUrl?.let { url ->
@@ -847,6 +1113,7 @@ fun BoxScope.PlayerHudOverlay(
     isScreenLocked: Boolean,
     showLockOrb: Boolean,
     isPlaying: Boolean,
+    isPlaybackEnded: Boolean = false,
     isBuffering: Boolean,
     isLoadingStream: Boolean,
     displayError: String?,
@@ -867,7 +1134,17 @@ fun BoxScope.PlayerHudOverlay(
     resumePromptMs: Long?,
     showSpeedMenu: Boolean,
     showQualityMenu: Boolean,
+    showTrackMenu: Boolean = false,
+    audioTracks: List<MediaTrackOption> = emptyList(),
+    subtitleTracks: List<MediaTrackOption> = emptyList(),
+    subtitlesDisabled: Boolean = false,
+    canEnterPip: Boolean = false,
+    hasPreviousEpisode: Boolean = false,
+    hasNextEpisode: Boolean = false,
     onBack: () -> Unit,
+    onEnterPip: () -> Unit = {},
+    onPreviousEpisode: () -> Unit = {},
+    onNextEpisode: () -> Unit = {},
     onToggleLock: () -> Unit,
     onCaptureCover: () -> Unit,
     onCycleAspectMode: () -> Unit,
@@ -883,14 +1160,21 @@ fun BoxScope.PlayerHudOverlay(
     onSelectLongPressBoostSpeed: (Float) -> Unit,
     onOpenQualityMenu: () -> Unit,
     onDismissQualityMenu: () -> Unit,
+    onOpenTrackMenu: () -> Unit = {},
+    onDismissTrackMenu: () -> Unit = {},
+    onSelectAudioTrack: (MediaTrackOption) -> Unit = {},
+    onSelectSubtitleTrack: (MediaTrackOption?) -> Unit = {},
     onSelectStream: (com.pan115.player.data.model.VideoStreamSource) -> Unit,
     onRetryLoad: () -> Unit,
     onAttachPreviewTexture: (TextureView) -> Unit,
     onDetachPreviewTexture: () -> Unit
 ) {
+    val anyModalOpen = showSpeedMenu || showQualityMenu || showTrackMenu
+    val hasSelectableTracks = audioTracks.size > 1 || subtitleTracks.isNotEmpty()
+
     // Loading / Buffering Glass Orb (hidden behind modals to prevent double-vision ghosting)
     AnimatedVisibility(
-        visible = !(showSpeedMenu || showQualityMenu) &&
+        visible = !anyModalOpen &&
             (isLoadingStream || (isBuffering && displayError == null)),
         enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.9f),
         exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.92f),
@@ -949,7 +1233,7 @@ fun BoxScope.PlayerHudOverlay(
 
     // Floating Left-Edge Screen Lock / Unlock Control (shared spatial anchor for seamless continuity)
     AnimatedVisibility(
-        visible = (!isScreenLocked && showControls && !isScrubbing && !(showSpeedMenu || showQualityMenu)) ||
+        visible = (!isScreenLocked && showControls && !isScrubbing && !anyModalOpen) ||
             (isScreenLocked && showLockOrb),
         enter = scaleIn(LiquidMotion.TactileSpring, initialScale = 0.85f) + fadeIn(tween(140)),
         exit = scaleOut(tween(130), targetScale = 0.9f) + fadeOut(tween(140)),
@@ -1098,7 +1382,7 @@ fun BoxScope.PlayerHudOverlay(
 
     // Transient Resume Banner ("已续播至 12:34 · 从头播放")
     AnimatedVisibility(
-        visible = resumePromptMs != null && !isScrubbing && !isScreenLocked && !(showSpeedMenu || showQualityMenu),
+        visible = resumePromptMs != null && !isScrubbing && !isScreenLocked && !anyModalOpen,
         enter = slideInVertically { it / 2 } + fadeIn(tween(180)),
         exit = slideOutVertically { it / 2 } + fadeOut(tween(160)),
         modifier = Modifier
@@ -1137,6 +1421,47 @@ fun BoxScope.PlayerHudOverlay(
         }
     }
 
+    // End-of-Playback Quick Action Banner ("播放完成 · 重播 / 下一集")
+    AnimatedVisibility(
+        visible = isPlaybackEnded && !isScrubbing && !isScreenLocked && !anyModalOpen && displayError == null,
+        enter = scaleIn(LiquidMotion.TactileSpring, initialScale = 0.9f) + fadeIn(tween(180)),
+        exit = scaleOut(tween(140), targetScale = 0.92f) + fadeOut(tween(140)),
+        modifier = Modifier.align(Alignment.Center)
+    ) {
+        LiquidGlassSurface(
+            shape = RoundedCornerShape(22.dp),
+            tintColor = GlassFillHud,
+            accentTint = IceCyan,
+            highlightIntensity = 1.25f,
+            modifier = Modifier.testTag("playback_ended_banner")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                LiquidGlassPill(
+                    label = "重新播放",
+                    selected = !hasNextEpisode,
+                    icon = Icons.Default.Replay,
+                    minHeight = 38.dp,
+                    onClick = onTogglePlayPause,
+                    modifier = Modifier.testTag("btn_replay_ended")
+                )
+                if (hasNextEpisode) {
+                    LiquidGlassPill(
+                        label = "下一集",
+                        selected = true,
+                        icon = Icons.Default.SkipNext,
+                        minHeight = 38.dp,
+                        onClick = onNextEpisode,
+                        modifier = Modifier.testTag("btn_ended_next_episode")
+                    )
+                }
+            }
+        }
+    }
+
     // 3. Floating Top Liquid Glass HUD Island (auto-hides during scrub so preview lens never overlaps in landscape)
     AnimatedVisibility(
         visible = !isScreenLocked && showControls && !isScrubbing,
@@ -1148,11 +1473,20 @@ fun BoxScope.PlayerHudOverlay(
             .padding(start = 12.dp, end = 12.dp, top = if (isLandscape) 10.dp else 18.dp)
     ) {
         LiquidGlassSurface(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {},
             shape = RoundedCornerShape(24.dp),
             tintColor = GlassFillHud,
             highlightIntensity = 1.15f
         ) {
+            val compactTopActions = !isLandscape && (hasSelectableTracks || canEnterPip)
+            val topBtnSize = if (compactTopActions) 32.dp else 36.dp
+            val topTouchSize = if (compactTopActions) 36.dp else 44.dp
+            val topIconSize = if (compactTopActions) 17.dp else 18.dp
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1163,11 +1497,11 @@ fun BoxScope.PlayerHudOverlay(
                     icon = Icons.AutoMirrored.Filled.ArrowBack,
                     contentDescription = "返回",
                     onClick = onBack,
-                    size = 38.dp,
-                    touchTargetSize = 44.dp,
+                    size = 36.dp,
+                    touchTargetSize = 40.dp,
                     iconSize = 19.dp
                 )
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = title,
@@ -1187,32 +1521,55 @@ fun BoxScope.PlayerHudOverlay(
                         )
                     }
                 }
-                Spacer(modifier = Modifier.width(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                Spacer(modifier = Modifier.width(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(if (compactTopActions) 0.dp else 2.dp)) {
+                    if (hasSelectableTracks) {
+                        LiquidGlassIconButton(
+                            icon = Icons.Default.Subtitles,
+                            contentDescription = "音轨与字幕",
+                            onClick = onOpenTrackMenu,
+                            active = subtitleTracks.isNotEmpty() && !subtitlesDisabled,
+                            size = topBtnSize,
+                            touchTargetSize = topTouchSize,
+                            iconSize = topIconSize,
+                            modifier = Modifier.testTag("btn_track_selector")
+                        )
+                    }
                     LiquidGlassIconButton(
                         icon = Icons.Default.PhotoCamera,
                         contentDescription = "将当前帧设为影片封面",
                         onClick = onCaptureCover,
-                        size = 36.dp,
-                        touchTargetSize = 44.dp,
-                        iconSize = 18.dp
+                        size = topBtnSize,
+                        touchTargetSize = topTouchSize,
+                        iconSize = topIconSize
                     )
                     LiquidGlassIconButton(
                         icon = Icons.Default.AspectRatio,
                         contentDescription = "切换画面比例",
                         onClick = onCycleAspectMode,
                         active = aspectMode != PlayerAspectMode.FIT,
-                        size = 36.dp,
-                        touchTargetSize = 44.dp,
-                        iconSize = 18.dp
+                        size = topBtnSize,
+                        touchTargetSize = topTouchSize,
+                        iconSize = topIconSize
                     )
+                    if (canEnterPip) {
+                        LiquidGlassIconButton(
+                            icon = Icons.Default.PictureInPictureAlt,
+                            contentDescription = "画中画小窗播放",
+                            onClick = onEnterPip,
+                            size = topBtnSize,
+                            touchTargetSize = topTouchSize,
+                            iconSize = topIconSize,
+                            modifier = Modifier.testTag("btn_enter_pip")
+                        )
+                    }
                     LiquidGlassIconButton(
                         icon = Icons.Default.ScreenRotation,
                         contentDescription = "旋转横竖屏",
                         onClick = onToggleOrientation,
-                        size = 36.dp,
-                        touchTargetSize = 44.dp,
-                        iconSize = 18.dp
+                        size = topBtnSize,
+                        touchTargetSize = topTouchSize,
+                        iconSize = topIconSize
                     )
                 }
             }
@@ -1230,7 +1587,12 @@ fun BoxScope.PlayerHudOverlay(
             .padding(start = 12.dp, end = 12.dp, bottom = if (isLandscape) 10.dp else 20.dp)
     ) {
         LiquidGlassSurface(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {},
             shape = RoundedCornerShape(26.dp),
             tintColor = GlassFillHud,
             highlightIntensity = 1.15f
@@ -1350,46 +1712,80 @@ fun BoxScope.PlayerHudOverlay(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
+                    val showInlineJumpButtons = isLandscape || (!hasPreviousEpisode && !hasNextEpisode)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
+                        if (hasPreviousEpisode) {
+                            LiquidGlassIconButton(
+                                icon = Icons.Default.SkipPrevious,
+                                contentDescription = "上一集",
+                                onClick = onPreviousEpisode,
+                                size = 36.dp,
+                                touchTargetSize = 40.dp,
+                                iconSize = 20.dp,
+                                modifier = Modifier.testTag("btn_prev_episode")
+                            )
+                        }
                         LiquidGlassIconButton(
-                            icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (isPlaying) "暂停" else "播放",
+                            icon = when {
+                                isPlaybackEnded -> Icons.Default.Replay
+                                isPlaying -> Icons.Default.Pause
+                                else -> Icons.Default.PlayArrow
+                            },
+                            contentDescription = when {
+                                isPlaybackEnded -> "重播"
+                                isPlaying -> "暂停"
+                                else -> "播放"
+                            },
                             onClick = onTogglePlayPause,
                             active = isPlaying,
-                            size = 44.dp,
-                            touchTargetSize = 46.dp,
+                            size = 42.dp,
+                            touchTargetSize = 44.dp,
                             iconSize = 24.dp,
                             modifier = Modifier.testTag("btn_play_pause")
                         )
-                        LiquidGlassIconButton(
-                            icon = Icons.Default.Replay10,
-                            contentDescription = "快退10秒",
-                            onClick = { onSeekByMs(-10_000L) },
-                            size = 38.dp,
-                            touchTargetSize = 44.dp,
-                            iconSize = 19.dp
-                        )
-                        LiquidGlassIconButton(
-                            icon = Icons.Default.Forward10,
-                            contentDescription = "快进10秒",
-                            onClick = { onSeekByMs(10_000L) },
-                            size = 38.dp,
-                            touchTargetSize = 44.dp,
-                            iconSize = 19.dp
-                        )
+                        if (hasNextEpisode) {
+                            LiquidGlassIconButton(
+                                icon = Icons.Default.SkipNext,
+                                contentDescription = "下一集",
+                                onClick = onNextEpisode,
+                                size = 36.dp,
+                                touchTargetSize = 40.dp,
+                                iconSize = 20.dp,
+                                modifier = Modifier.testTag("btn_next_episode")
+                            )
+                        }
+                        if (showInlineJumpButtons) {
+                            LiquidGlassIconButton(
+                                icon = Icons.Default.Replay10,
+                                contentDescription = "快退10秒",
+                                onClick = { onSeekByMs(-10_000L) },
+                                size = 36.dp,
+                                touchTargetSize = 40.dp,
+                                iconSize = 19.dp
+                            )
+                            LiquidGlassIconButton(
+                                icon = Icons.Default.Forward10,
+                                contentDescription = "快进10秒",
+                                onClick = { onSeekByMs(10_000L) },
+                                size = 36.dp,
+                                touchTargetSize = 40.dp,
+                                iconSize = 19.dp
+                            )
+                        }
                     }
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         LiquidGlassPill(
                             label = "${playbackSpeed}x",
                             selected = playbackSpeed != 1.0f,
-                            minHeight = 36.dp,
+                            minHeight = 34.dp,
+                            horizontalPadding = 10.dp,
                             onClick = onOpenSpeedMenu,
                             modifier = Modifier.testTag("btn_speed_selector")
                         )
@@ -1397,7 +1793,8 @@ fun BoxScope.PlayerHudOverlay(
                             label = activeStreamLabel,
                             selected = true,
                             accentColor = if (isOriginalStream) VipAmber else SkyAccent,
-                            minHeight = 36.dp,
+                            minHeight = 34.dp,
+                            horizontalPadding = 10.dp,
                             onClick = onOpenQualityMenu,
                             modifier = Modifier.testTag("btn_quality_selector")
                         )
@@ -1681,6 +2078,229 @@ fun BoxScope.PlayerHudOverlay(
             }
         }
     }
+
+    // 7. Centered Liquid Glass Audio & Subtitle Track Picker Overlay (for BT multi-track MKV)
+    AnimatedVisibility(
+        visible = showTrackMenu,
+        enter = fadeIn(tween(150)),
+        exit = fadeOut(tween(120)),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.66f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismissTrackMenu
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .animateEnterExit(
+                        enter = scaleIn(LiquidMotion.ShellSpring, initialScale = 0.92f) + fadeIn(tween(140)),
+                        exit = scaleOut(tween(110), targetScale = 0.95f) + fadeOut(tween(110))
+                    )
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .testTag("track_picker_overlay")
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {}
+            ) {
+                LiquidGlassSurface(
+                    modifier = Modifier
+                        .width(if (isLandscape) 356.dp else 316.dp)
+                        .heightIn(max = (maxHeight - 8.dp).coerceAtLeast(220.dp)),
+                    shape = RoundedCornerShape(26.dp),
+                    tintColor = Color(0xEE0D1728),
+                    highlightIntensity = 1.15f
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 18.dp, vertical = 14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "音轨与字幕",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary
+                            )
+                            LiquidGlassIconButton(
+                                icon = Icons.Default.Close,
+                                contentDescription = "关闭音轨与字幕面板",
+                                onClick = onDismissTrackMenu,
+                                size = 32.dp,
+                                touchTargetSize = 44.dp,
+                                iconSize = 16.dp
+                            )
+                        }
+
+                        if (audioTracks.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = "音轨",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = IceCyan,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                audioTracks.forEach { track ->
+                                    TrackSelectionRow(
+                                        title = track.label,
+                                        subtitle = track.detail,
+                                        selected = track.isSelected,
+                                        accent = SkyAccent,
+                                        onClick = { onSelectAudioTrack(track) }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (subtitleTracks.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                text = "内嵌字幕",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = VipAmber,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TrackSelectionRow(
+                                    title = "关闭字幕",
+                                    subtitle = "不显示视频内嵌字幕",
+                                    selected = subtitlesDisabled,
+                                    accent = VipAmber,
+                                    onClick = { onSelectSubtitleTrack(null) }
+                                )
+                                subtitleTracks.forEach { track ->
+                                    TrackSelectionRow(
+                                        title = track.label,
+                                        subtitle = track.detail,
+                                        selected = !subtitlesDisabled && track.isSelected,
+                                        accent = VipAmber,
+                                        onClick = { onSelectSubtitleTrack(track) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackSelectionRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    LiquidGlassSurface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        tintColor = if (selected) accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f),
+        accentTint = accent,
+        highlightIntensity = if (selected) 1.1f else 0.5f,
+        onClick = onClick
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = if (selected) TextPrimary else TextPrimary.copy(alpha = 0.88f),
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (selected) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "当前",
+                    color = accent,
+                    style = MicroBadgeTextStyle,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(accent.copy(alpha = 0.2f))
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+internal fun extractTrackOptions(tracks: Tracks, trackType: Int): List<MediaTrackOption> {
+    val result = mutableListOf<MediaTrackOption>()
+    var counter = 1
+    tracks.groups.forEachIndexed { groupIdx, group ->
+        if (group.type != trackType) return@forEachIndexed
+        for (trackIdx in 0 until group.length) {
+            if (!group.isTrackSupported(trackIdx)) continue
+            val format = group.getTrackFormat(trackIdx)
+            val langDisplay = format.language
+                ?.takeIf { it.isNotBlank() && !it.equals("und", ignoreCase = true) }
+                ?.let { code -> Locale.forLanguageTag(code).getDisplayLanguage(Locale.CHINESE).ifBlank { code.uppercase(Locale.US) } }
+            val label = format.label?.takeIf { it.isNotBlank() }
+                ?: langDisplay
+                ?: if (trackType == C.TRACK_TYPE_AUDIO) "音轨 $counter" else "字幕 $counter"
+            val detail = buildList {
+                if (!format.label.isNullOrBlank() && !langDisplay.isNullOrBlank() && !format.label!!.contains(langDisplay, ignoreCase = true)) {
+                    add(langDisplay)
+                }
+                format.sampleMimeType?.substringAfter('/')?.uppercase(Locale.US)?.let { add(it) }
+                if (trackType == C.TRACK_TYPE_AUDIO && format.channelCount > 0) {
+                    val chLabel = when (format.channelCount) {
+                        1 -> "单声道"
+                        2 -> "立体声"
+                        6 -> "5.1 声道"
+                        8 -> "7.1 声道"
+                        else -> "${format.channelCount} 声道"
+                    }
+                    add(chLabel)
+                }
+            }.joinToString(" · ")
+            result += MediaTrackOption(
+                groupIndex = groupIdx,
+                trackIndex = trackIdx,
+                label = label,
+                detail = detail,
+                isSelected = group.isTrackSelected(trackIdx)
+            )
+            counter++
+        }
+    }
+    return result
 }
 
 @Composable

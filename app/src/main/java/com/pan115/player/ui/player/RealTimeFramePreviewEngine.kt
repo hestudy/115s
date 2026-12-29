@@ -21,11 +21,15 @@ import com.pan115.player.data.model.VideoStreamSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 
@@ -38,9 +42,10 @@ enum class PreviewMode(val badge: String) {
 /**
  * Dual-mode real-time frame scrubbing preview engine:
  * - Mode A (HLS_SIDECAR): Dedicated muted ExoPlayer pointed at 115's lowest-bitrate m3u8 stream
- *   with SeekParameters.CLOSEST_SYNC, rendering directly to a preview TextureView.
+ *   with SeekParameters.CLOSEST_SYNC, lazily prepared on first scrub to avoid holding an extra
+ *   hardware decoder during normal playback.
  * - Mode B (KEYFRAME_RANGE): Fallback MediaMetadataRetriever over HTTP Range with 2s LRU bitmap cache
- *   when a cold BT video has not been transcoded into m3u8 yet.
+ *   serialized by a Mutex so native calls and release() can never race across threads.
  */
 @OptIn(UnstableApi::class)
 class RealTimeFramePreviewEngine(
@@ -49,9 +54,14 @@ class RealTimeFramePreviewEngine(
     private val scope: CoroutineScope
 ) {
     private var sidecarPlayer: ExoPlayer? = null
+    private var pendingHlsSource: VideoStreamSource? = null
     private var currentTextureView: TextureView? = null
     private var fallbackSource: VideoStreamSource? = null
     private var retriever: MediaMetadataRetriever? = null
+    private var retrieverUrl: String? = null
+    private val retrieverMutex = Mutex()
+    @Volatile
+    private var isReleased: Boolean = false
     private var lastSeekDispatchMs: Long = 0L
     private var lastRequestedPosMs: Long = -1L
     private var pendingSeekJob: Job? = null
@@ -68,21 +78,27 @@ class RealTimeFramePreviewEngine(
     val isFrameReady: StateFlow<Boolean> = _isFrameReady.asStateFlow()
 
     fun prepare(previewSource: VideoStreamSource?) {
-        releaseInternal()
+        releaseInternal(resetReleasedFlag = false)
+        isReleased = false
         if (previewSource == null) {
             _mode.value = PreviewMode.NONE
             return
         }
 
         if (previewSource.isHls) {
-            setupHlsSidecar(previewSource)
+            // Defer ExoPlayer allocation & codec preparation until the user actually scrubs
+            pendingHlsSource = previewSource
+            _mode.value = PreviewMode.HLS_SIDECAR
+            _isFrameReady.value = false
         } else {
             setupRangeFallback(previewSource)
         }
     }
 
-    private fun setupHlsSidecar(source: VideoStreamSource) {
-        _mode.value = PreviewMode.HLS_SIDECAR
+    private fun ensureHlsSidecarInitialized(): ExoPlayer? {
+        sidecarPlayer?.let { return it }
+        val source = pendingHlsSource ?: return null
+        if (isReleased) return null
         _isFrameReady.value = false
 
         val dataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
@@ -121,6 +137,7 @@ class RealTimeFramePreviewEngine(
 
         sidecarPlayer = player
         currentTextureView?.let { player.setVideoTextureView(it) }
+        return player
     }
 
     private fun setupRangeFallback(source: VideoStreamSource) {
@@ -131,13 +148,19 @@ class RealTimeFramePreviewEngine(
 
     fun attachTextureView(textureView: TextureView?) {
         currentTextureView = textureView
-        sidecarPlayer?.setVideoTextureView(textureView)
-        if (textureView != null && lastRequestedPosMs >= 0L && _mode.value == PreviewMode.HLS_SIDECAR) {
-            sidecarPlayer?.seekTo(lastRequestedPosMs)
+        if (textureView != null && _mode.value == PreviewMode.HLS_SIDECAR) {
+            val player = ensureHlsSidecarInitialized()
+            player?.setVideoTextureView(textureView)
+            if (lastRequestedPosMs >= 0L) {
+                player?.seekTo(lastRequestedPosMs)
+            }
+        } else {
+            sidecarPlayer?.setVideoTextureView(textureView)
         }
     }
 
     fun requestPreviewFrame(targetPositionMs: Long) {
+        if (isReleased) return
         val safePos = targetPositionMs.coerceAtLeast(0L)
         lastRequestedPosMs = safePos
         when (_mode.value) {
@@ -148,7 +171,7 @@ class RealTimeFramePreviewEngine(
     }
 
     private fun seekSidecarThrottled(targetPositionMs: Long) {
-        val player = sidecarPlayer ?: return
+        val player = ensureHlsSidecarInitialized() ?: return
         val now = System.currentTimeMillis()
         val elapsed = now - lastSeekDispatchMs
         if (elapsed >= 90L) {
@@ -177,22 +200,32 @@ class RealTimeFramePreviewEngine(
         pendingSeekJob = scope.launch {
             delay(180L)
             val source = fallbackSource ?: return@launch
+            if (isReleased) return@launch
             val bmp = withContext(Dispatchers.IO) {
-                try {
-                    val mmr = retriever ?: MediaMetadataRetriever().also {
-                        it.setDataSource(source.url, source.headers)
-                        retriever = it
+                retrieverMutex.withLock {
+                    if (isReleased || fallbackSource?.url != source.url) return@withLock null
+                    try {
+                        val mmr = if (retriever != null && retrieverUrl == source.url) {
+                            retriever!!
+                        } else {
+                            runCatching { retriever?.release() }
+                            MediaMetadataRetriever().also {
+                                it.setDataSource(source.url, source.headers)
+                                retriever = it
+                                retrieverUrl = source.url
+                            }
+                        }
+                        val raw = mmr.getFrameAtTime(
+                            targetPositionMs * 1000L,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                        )
+                        raw?.let { scalePreviewBitmap(it, 360) }
+                    } catch (_: Exception) {
+                        null
                     }
-                    val raw = mmr.getFrameAtTime(
-                        targetPositionMs * 1000L,
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                    )
-                    raw?.let { scalePreviewBitmap(it, 360) }
-                } catch (_: Exception) {
-                    null
                 }
             }
-            if (bmp != null) {
+            if (bmp != null && !isReleased) {
                 frameCache.put(bucketKey, bmp)
                 _fallbackBitmap.value = bmp
                 _isFrameReady.value = true
@@ -209,17 +242,25 @@ class RealTimeFramePreviewEngine(
         return scaled
     }
 
-    private fun releaseInternal() {
+    private fun releaseInternal(resetReleasedFlag: Boolean) {
+        if (resetReleasedFlag) {
+            isReleased = true
+        }
         pendingSeekJob?.cancel()
         pendingSeekJob = null
         sidecarPlayer?.release()
         sidecarPlayer = null
+        pendingHlsSource = null
         fallbackSource = null
-        try {
-            retriever?.release()
-        } catch (_: Exception) {
+        cleanupScope.launch {
+            withContext(NonCancellable) {
+                retrieverMutex.withLock {
+                    runCatching { retriever?.release() }
+                    retriever = null
+                    retrieverUrl = null
+                }
+            }
         }
-        retriever = null
         frameCache.evictAll()
         _fallbackBitmap.value = null
         _isFrameReady.value = false
@@ -227,7 +268,11 @@ class RealTimeFramePreviewEngine(
 
     fun release() {
         currentTextureView = null
-        releaseInternal()
+        releaseInternal(resetReleasedFlag = true)
         _mode.value = PreviewMode.NONE
+    }
+
+    companion object {
+        private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 }

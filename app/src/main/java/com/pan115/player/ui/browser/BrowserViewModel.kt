@@ -9,6 +9,7 @@ import com.pan115.player.data.model.FileSortOrder
 import com.pan115.player.data.model.Pan115Credential
 import com.pan115.player.data.model.Pan115Exception
 import com.pan115.player.data.model.UserSettings
+import com.pan115.player.data.model.VideoStreamSource
 import com.pan115.player.data.repository.BrowserDataSource
 import com.pan115.player.domain.BtFolderProcessor
 import kotlinx.coroutines.CancellationException
@@ -26,6 +27,20 @@ import kotlinx.coroutines.launch
 data class BreadcrumbEntry(
     val cid: String,
     val name: String
+)
+
+data class ScrollRestoreRequest(
+    val id: Long,
+    val index: Int = 0,
+    val offset: Int = 0
+)
+
+data class CardPreviewState(
+    val itemId: String,
+    val video: CloudItem,
+    val isLoading: Boolean = true,
+    val hlsStream: VideoStreamSource? = null,
+    val framePaths: List<String> = emptyList()
 )
 
 enum class BrowserItemFilter(val label: String) {
@@ -56,6 +71,8 @@ data class BrowserUiState(
     val coverCacheBytes: Long = 0L,
     val riskControlUrl: String? = null,
     val authExpired: Boolean = false,
+    val pendingScroll: ScrollRestoreRequest? = null,
+    val cardPreview: CardPreviewState? = null,
     val settings: UserSettings = UserSettings()
 ) {
     val currentCid: String get() = breadcrumbs.last().cid
@@ -108,11 +125,20 @@ class BrowserViewModel(
     private var searchDebounceJob: Job? = null
     private var folderCoverPrefetchJob: Job? = null
     private var autoCoverJob: Job? = null
+    private var resolveFolderCoversJob: Job? = null
+    private var cardPreviewJob: Job? = null
 
     private var latestVisibleIds: List<String> = emptyList()
     private val failedCoverKeys = mutableSetOf<String>()
+    private val savedFolderScrolls = mutableMapOf<String, Pair<Int, Int>>()
+    private var nextScrollRequestId = 1L
     private var autoCoverPausedByRiskControl = false
+    private var isPausedForPlayback = false
+    private var isPausedForPreview = false
     private var lastSearchVideosOnly: Boolean? = null
+
+    private fun createScrollRequest(index: Int = 0, offset: Int = 0): ScrollRestoreRequest =
+        ScrollRestoreRequest(id = nextScrollRequestId++, index = index.coerceAtLeast(0), offset = offset.coerceAtLeast(0))
 
     init {
         refreshCoverCacheStats()
@@ -133,7 +159,8 @@ class BrowserViewModel(
                 if (initializedSettings &&
                     (prev.sortOrder != newSettings.sortOrder || prev.sortAscending != newSettings.sortAscending)
                 ) {
-                    refreshCurrentFolder()
+                    savedFolderScrolls.remove(_uiState.value.currentCid)
+                    refreshCurrentFolder(scrollToTop = true)
                 }
                 if (!newSettings.autoExtractCovers) {
                     stopAutoCoverExtraction()
@@ -143,7 +170,77 @@ class BrowserViewModel(
                 initializedSettings = true
             }
         }
+        viewModelScope.launch {
+            var sawNonEmptyHistory = false
+            repository.recentHistoryFlow.collect { historyList ->
+                if (historyList.isEmpty() && !sawNonEmptyHistory) return@collect
+                if (historyList.isNotEmpty()) sawNonEmptyHistory = true
+                val historyByPickCode = historyList.associateBy { it.pickCode }
+                _uiState.update { s ->
+                    var changed = false
+                    val updatedRaw = s.rawItems.map { item ->
+                        if (item.isDirectory || item.pickCode.isBlank()) {
+                            item
+                        } else {
+                            val hist = historyByPickCode[item.pickCode]
+                            if (hist == null) {
+                                if (historyList.isEmpty() &&
+                                    (item.lastPlayedPositionMs != 0L || item.lastPlayedDurationMs != 0L)
+                                ) {
+                                    changed = true
+                                    item.copy(lastPlayedPositionMs = 0L, lastPlayedDurationMs = 0L)
+                                } else {
+                                    item
+                                }
+                            } else {
+                                val newCover = hist.localCoverPath.takeIf { it.isNotBlank() }
+                                    ?: repository.getLocalCoverPath(item.coverCacheKey)
+                                    ?: item.localCoverPath
+                                if (hist.positionMs != item.lastPlayedPositionMs ||
+                                    hist.durationMs != item.lastPlayedDurationMs ||
+                                    newCover != item.localCoverPath
+                                ) {
+                                    changed = true
+                                    item.copy(
+                                        lastPlayedPositionMs = hist.positionMs,
+                                        lastPlayedDurationMs = hist.durationMs,
+                                        localCoverPath = newCover
+                                    )
+                                } else {
+                                    item
+                                }
+                            }
+                        }
+                    }
+                    if (!changed) {
+                        s
+                    } else {
+                        s.copy(
+                            rawItems = updatedRaw,
+                            displayItems = processItemsForCurrentMode(updatedRaw, s.settings, s.isRecursiveVideoActive)
+                        )
+                    }
+                }
+            }
+        }
         loadFolder(cid = "0", forceRemote = false)
+    }
+
+    fun updateScrollPosition(index: Int, offset: Int) {
+        val state = _uiState.value
+        if (state.pendingScroll != null || state.isLoading) return
+        if (!state.isRemoteSearchActive &&
+            !state.isRecursiveVideoActive &&
+            state.itemFilter == BrowserItemFilter.ALL
+        ) {
+            savedFolderScrolls[state.currentCid] = index.coerceAtLeast(0) to offset.coerceAtLeast(0)
+        }
+    }
+
+    fun consumePendingScroll(requestId: Long) {
+        _uiState.update { state ->
+            if (state.pendingScroll?.id == requestId) state.copy(pendingScroll = null) else state
+        }
     }
 
     fun openFolder(folder: CloudItem) {
@@ -157,16 +254,20 @@ class BrowserViewModel(
                 searchQuery = "",
                 isRemoteSearchActive = false,
                 isRecursiveVideoActive = false,
-                itemFilter = BrowserItemFilter.ALL
+                itemFilter = BrowserItemFilter.ALL,
+                isLoading = true,
+                pendingScroll = null
             )
         }
-        loadFolder(cid = folder.id, forceRemote = false)
+        loadFolder(cid = folder.id, forceRemote = false, targetScroll = 0 to 0)
     }
 
     fun navigateToBreadcrumb(index: Int) {
         val current = _uiState.value.breadcrumbs
         if (index !in current.indices || index == current.lastIndex) return
         val trimmed = current.subList(0, index + 1)
+        val targetCid = trimmed.last().cid
+        val restoredScroll = savedFolderScrolls[targetCid] ?: (0 to 0)
         cancelTransientJobs()
         savedFolderPaging = null
         latestVisibleIds = emptyList()
@@ -176,10 +277,12 @@ class BrowserViewModel(
                 searchQuery = "",
                 isRemoteSearchActive = false,
                 isRecursiveVideoActive = false,
-                itemFilter = BrowserItemFilter.ALL
+                itemFilter = BrowserItemFilter.ALL,
+                isLoading = true,
+                pendingScroll = null
             )
         }
-        loadFolder(cid = trimmed.last().cid, forceRemote = false)
+        loadFolder(cid = targetCid, forceRemote = false, targetScroll = restoredScroll)
     }
 
     fun navigateUp(): Boolean {
@@ -239,6 +342,7 @@ class BrowserViewModel(
                 searchDebounceJob?.cancel()
                 executeRemoteSearch(query = trimmedQuery)
             } else {
+                _uiState.update { it.copy(pendingScroll = createScrollRequest(0, 0)) }
                 scheduleAutoCoverExtraction()
             }
             return
@@ -255,9 +359,22 @@ class BrowserViewModel(
             }
             loadRecursiveVideos(cid = state.currentCid)
         } else if (state.isRecursiveVideoActive) {
-            _uiState.update { it.copy(isRecursiveVideoActive = false) }
-            loadFolder(cid = state.currentCid, forceRemote = false)
+            val targetScroll = if (filter == BrowserItemFilter.ALL) {
+                savedFolderScrolls[state.currentCid] ?: (0 to 0)
+            } else {
+                0 to 0
+            }
+            _uiState.update { it.copy(isRecursiveVideoActive = false, pendingScroll = null) }
+            loadFolder(cid = state.currentCid, forceRemote = false, targetScroll = targetScroll)
         } else {
+            val targetScroll = if (filter == BrowserItemFilter.ALL) {
+                savedFolderScrolls[state.currentCid] ?: (0 to 0)
+            } else {
+                0 to 0
+            }
+            _uiState.update {
+                it.copy(pendingScroll = createScrollRequest(targetScroll.first, targetScroll.second))
+            }
             scheduleAutoCoverExtraction()
         }
     }
@@ -277,14 +394,258 @@ class BrowserViewModel(
         _uiState.update { it.copy(coverCacheCount = count, coverCacheBytes = bytes) }
     }
 
-    fun removeHistoryItem(pickCode: String) {
-        viewModelScope.launch {
-            repository.deletePlaybackHistory(pickCode)
-            _uiState.update { it.copy(toastMessage = "已从继续观看移除") }
+    fun resetSearchAndFilter() {
+        searchDebounceJob?.cancel()
+        lastSearchVideosOnly = null
+        val state = _uiState.value
+        val needsReload = state.isRemoteSearchActive || state.isRecursiveVideoActive
+        val targetScroll = savedFolderScrolls[state.currentCid] ?: (0 to 0)
+        _uiState.update {
+            it.copy(
+                searchQuery = "",
+                isRemoteSearchActive = false,
+                isRecursiveVideoActive = false,
+                itemFilter = BrowserItemFilter.ALL,
+                pendingScroll = if (!needsReload) createScrollRequest(targetScroll.first, targetScroll.second) else null
+            )
+        }
+        if (needsReload) {
+            loadFolder(cid = state.currentCid, forceRemote = false, targetScroll = targetScroll)
+        } else {
+            scheduleAutoCoverExtraction()
         }
     }
 
-    fun refreshCurrentFolder() {
+    fun removeHistoryItem(pickCode: String) {
+        viewModelScope.launch {
+            repository.deletePlaybackHistory(pickCode)
+            _uiState.update { state ->
+                val updatedRaw = state.rawItems.map { item ->
+                    if (!item.isDirectory && item.pickCode == pickCode) {
+                        item.copy(lastPlayedPositionMs = 0L, lastPlayedDurationMs = 0L)
+                    } else {
+                        item
+                    }
+                }
+                state.copy(
+                    rawItems = updatedRaw,
+                    displayItems = processItemsForCurrentMode(updatedRaw, state.settings, state.isRecursiveVideoActive),
+                    toastMessage = "已从继续观看移除"
+                )
+            }
+        }
+    }
+
+    fun clearPlaybackHistory() {
+        viewModelScope.launch {
+            repository.clearPlaybackHistory()
+            _uiState.update { state ->
+                val clearedRaw = state.rawItems.map { item ->
+                    if (item.isDirectory) item
+                    else item.copy(lastPlayedPositionMs = 0L, lastPlayedDurationMs = 0L)
+                }
+                state.copy(
+                    rawItems = clearedRaw,
+                    displayItems = processItemsForCurrentMode(clearedRaw, state.settings, state.isRecursiveVideoActive),
+                    toastMessage = "已清空观看记录"
+                )
+            }
+        }
+    }
+
+    fun pauseBackgroundWorkForPlayback() {
+        isPausedForPlayback = true
+        stopCardPreview(resumeAutoCover = false)
+        resolveFolderCoversJob?.cancel()
+        stopCoverJobs()
+    }
+
+    /**
+     * Starts an inline card video preview on long-press:
+     * 1. Instant 0ms playback if storyboard frames are already cached on local disk.
+     * 2. Otherwise resolves the lowest-bitrate 115 HLS m3u8 stream for smooth muted highlight playback.
+     * 3. Falls back to streaming 5 HTTP Range keyframes (cached permanently) for untranscoded BT MKVs.
+     */
+    fun startCardPreview(cardItemId: String, video: CloudItem) {
+        if (video.isDirectory || video.pickCode.isBlank()) return
+        if (_uiState.value.cardPreview?.itemId == cardItemId) {
+            stopCardPreview()
+            return
+        }
+
+        cardPreviewJob?.cancel()
+        isPausedForPreview = true
+        stopAutoCoverExtraction()
+
+        val cachedFrames = repository.getCachedPreviewFrames(video.coverCacheKey)
+        if (cachedFrames.size >= 3) {
+            _uiState.update {
+                it.copy(
+                    cardPreview = CardPreviewState(
+                        itemId = cardItemId,
+                        video = video,
+                        isLoading = false,
+                        framePaths = cachedFrames
+                    )
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                cardPreview = CardPreviewState(
+                    itemId = cardItemId,
+                    video = video,
+                    isLoading = true,
+                    framePaths = cachedFrames
+                )
+            )
+        }
+
+        cardPreviewJob = viewModelScope.launch {
+            try {
+                val stream = repository.resolveCardPreviewStream(video.pickCode)
+                if (stream == null) {
+                    if (cachedFrames.isEmpty()) {
+                        stopCardPreview()
+                        _uiState.update { it.copy(toastMessage = "暂无法获取该视频预览帧") }
+                    } else {
+                        _uiState.update { s ->
+                            s.copy(cardPreview = s.cardPreview?.takeIf { it.itemId == cardItemId }?.copy(isLoading = false))
+                        }
+                    }
+                    return@launch
+                }
+
+                if (stream.isHls) {
+                    _uiState.update { s ->
+                        if (s.cardPreview?.itemId != cardItemId) s
+                        else s.copy(
+                            cardPreview = s.cardPreview.copy(
+                                isLoading = true,
+                                hlsStream = stream
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                extractRangePreviewFrames(cardItemId = cardItemId, video = video, stream = stream)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Pan115Exception.RiskControlRequired) {
+                autoCoverPausedByRiskControl = true
+                stopCardPreview(resumeAutoCover = false)
+                handleError(e, isLoadMore = false)
+            } catch (e: Pan115Exception.AuthExpired) {
+                autoCoverPausedByRiskControl = true
+                stopCardPreview(resumeAutoCover = false)
+                handleError(e, isLoadMore = false)
+            } catch (_: Exception) {
+                if (cachedFrames.isEmpty()) {
+                    stopCardPreview()
+                    _uiState.update { it.copy(toastMessage = "预览帧加载失败") }
+                }
+            }
+        }
+    }
+
+    /**
+     * Called if HLS inline preview playback errors out on a card; cleanly falls back to
+     * HTTP Range keyframe storyboard extraction or stops preview if unavailable.
+     */
+    fun fallbackCardPreviewToKeyframes() {
+        val current = _uiState.value.cardPreview ?: return
+        if (current.framePaths.isNotEmpty()) {
+            _uiState.update { s ->
+                s.copy(cardPreview = s.cardPreview?.copy(hlsStream = null, isLoading = false))
+            }
+            return
+        }
+        val cardItemId = current.itemId
+        val video = current.video
+        cardPreviewJob?.cancel()
+        cardPreviewJob = viewModelScope.launch {
+            _uiState.update { s ->
+                if (s.cardPreview?.itemId != cardItemId) s
+                else s.copy(cardPreview = s.cardPreview.copy(hlsStream = null, isLoading = true))
+            }
+            try {
+                val stream = repository.resolveOriginalPreviewStream(video.pickCode)
+                if (stream == null) {
+                    stopCardPreview()
+                    _uiState.update { it.copy(toastMessage = "该视频暂不支持实时预览") }
+                    return@launch
+                }
+                extractRangePreviewFrames(cardItemId = cardItemId, video = video, stream = stream)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Pan115Exception.RiskControlRequired) {
+                autoCoverPausedByRiskControl = true
+                stopCardPreview(resumeAutoCover = false)
+                handleError(e, isLoadMore = false)
+            } catch (e: Pan115Exception.AuthExpired) {
+                autoCoverPausedByRiskControl = true
+                stopCardPreview(resumeAutoCover = false)
+                handleError(e, isLoadMore = false)
+            } catch (_: Exception) {
+                stopCardPreview()
+            }
+        }
+    }
+
+    private suspend fun extractRangePreviewFrames(
+        cardItemId: String,
+        video: CloudItem,
+        stream: VideoStreamSource
+    ) {
+        val frames = repository.extractCardPreviewFrames(video, stream) { partialFrames ->
+            _uiState.update { s ->
+                if (s.cardPreview?.itemId != cardItemId) s
+                else s.copy(
+                    cardPreview = s.cardPreview.copy(
+                        isLoading = false,
+                        hlsStream = null,
+                        framePaths = partialFrames
+                    )
+                )
+            }
+        }
+        repository.getLocalCoverPath(video.coverCacheKey)?.let { savedCover ->
+            val folderId = cardItemId.takeIf { it != video.id }
+            applyExtractedCover(video = video, savedPath = savedCover, folderId = folderId)
+            refreshCoverCacheStats()
+        }
+        if (frames.isEmpty()) {
+            stopCardPreview()
+            _uiState.update { it.copy(toastMessage = "暂无法提取该视频预览帧") }
+        } else {
+            _uiState.update { s ->
+                if (s.cardPreview?.itemId != cardItemId) s
+                else s.copy(
+                    cardPreview = s.cardPreview.copy(
+                        isLoading = false,
+                        framePaths = frames
+                    )
+                )
+            }
+        }
+    }
+
+    fun stopCardPreview(resumeAutoCover: Boolean = true) {
+        cardPreviewJob?.cancel()
+        cardPreviewJob = null
+        isPausedForPreview = false
+        if (_uiState.value.cardPreview != null) {
+            _uiState.update { it.copy(cardPreview = null) }
+        }
+        if (resumeAutoCover) {
+            scheduleAutoCoverExtraction()
+        }
+    }
+
+    fun refreshCurrentFolder(scrollToTop: Boolean = false) {
         val state = _uiState.value
         val trimmedQuery = state.searchQuery.trim()
         when {
@@ -296,7 +657,11 @@ class BrowserViewModel(
                 loadRecursiveVideos(cid = state.currentCid)
             }
             else -> {
-                loadFolder(cid = state.currentCid, forceRemote = true)
+                loadFolder(
+                    cid = state.currentCid,
+                    forceRemote = true,
+                    targetScroll = if (scrollToTop) 0 to 0 else null
+                )
             }
         }
     }
@@ -404,11 +769,20 @@ class BrowserViewModel(
         if (state.itemFilter == BrowserItemFilter.VIDEOS) {
             loadRecursiveVideos(cid = state.currentCid)
         } else {
-            loadFolder(cid = state.currentCid, forceRemote = false)
+            val targetScroll = if (state.itemFilter == BrowserItemFilter.ALL) {
+                savedFolderScrolls[state.currentCid] ?: (0 to 0)
+            } else {
+                0 to 0
+            }
+            loadFolder(cid = state.currentCid, forceRemote = false, targetScroll = targetScroll)
         }
     }
 
-    private fun loadFolder(cid: String, forceRemote: Boolean) {
+    private fun loadFolder(
+        cid: String,
+        forceRemote: Boolean,
+        targetScroll: Pair<Int, Int>? = null
+    ) {
         loadJob?.cancel()
         loadMoreJob?.cancel()
         stopCoverJobs()
@@ -416,12 +790,23 @@ class BrowserViewModel(
         currentOffset = restoredPaging?.offset ?: 0
 
         loadJob = viewModelScope.launch {
-            val cached = repository.getCachedFolderItems(cid)
+            val snapshot = repository.getCachedFolderSnapshot(cid)
+            val cached = snapshot?.items.orEmpty()
+            val settings = _uiState.value.settings
+            val sortMismatch = snapshot != null && (
+                (snapshot.sortOrder != null && snapshot.sortOrder != settings.sortOrder) ||
+                    (snapshot.sortAscending != null && snapshot.sortAscending != settings.sortAscending)
+                )
+            val shouldFetchRemote = forceRemote || cached.isEmpty() || sortMismatch
+
             if (cached.isNotEmpty()) {
-                val settings = _uiState.value.settings
                 val processed = processItemsForCurrentMode(cached, settings, isRecursiveVideo = false)
-                if (restoredPaging == null) {
-                    currentOffset = cached.size
+                val effectiveOffset = restoredPaging?.offset ?: snapshot?.fetchedOffset ?: cached.size
+                val effectiveTotal = restoredPaging?.totalCount ?: snapshot?.totalCount ?: cached.size
+                val effectiveHasMore = restoredPaging?.hasMore ?: snapshot?.hasMore ?: false
+                currentOffset = effectiveOffset
+                if (!sortMismatch) {
+                    savedFolderPaging = SavedFolderPaging(cid, effectiveOffset, effectiveTotal, effectiveHasMore)
                 }
                 _uiState.update {
                     it.copy(
@@ -429,15 +814,20 @@ class BrowserViewModel(
                         displayItems = processed,
                         isRemoteSearchActive = false,
                         isRecursiveVideoActive = false,
-                        totalCount = restoredPaging?.totalCount ?: cached.size,
-                        hasMore = restoredPaging?.hasMore ?: false,
-                        isLoading = forceRemote,
+                        totalCount = effectiveTotal,
+                        hasMore = effectiveHasMore,
+                        isLoading = shouldFetchRemote,
                         isLoadingMore = false,
-                        errorMessage = null
+                        errorMessage = null,
+                        pendingScroll = if (!shouldFetchRemote && targetScroll != null) {
+                            createScrollRequest(targetScroll.first, targetScroll.second)
+                        } else {
+                            it.pendingScroll
+                        }
                     )
                 }
                 resolveSubfolderSingleCovers(cached, settings)
-                if (!forceRemote) {
+                if (!shouldFetchRemote) {
                     scheduleAutoCoverExtraction()
                 }
             } else {
@@ -456,13 +846,16 @@ class BrowserViewModel(
                 }
             }
 
-            if (forceRemote || cached.isEmpty()) {
-                fetchRemoteFirstPage(cid)
+            if (shouldFetchRemote) {
+                fetchRemoteFirstPage(cid, targetScroll = if (sortMismatch) 0 to 0 else targetScroll)
             }
         }
     }
 
-    private suspend fun fetchRemoteFirstPage(cid: String) {
+    private suspend fun fetchRemoteFirstPage(
+        cid: String,
+        targetScroll: Pair<Int, Int>? = null
+    ) {
         _uiState.update { it.copy(isLoading = true, errorMessage = null) }
         try {
             val settings = _uiState.value.settings
@@ -484,7 +877,8 @@ class BrowserViewModel(
                     totalCount = page.totalCount,
                     hasMore = page.hasMore,
                     isLoading = false,
-                    errorMessage = null
+                    errorMessage = null,
+                    pendingScroll = targetScroll?.let { createScrollRequest(it.first, it.second) } ?: s.pendingScroll
                 )
             }
             resolveSubfolderSingleCovers(page.items, settings)
@@ -547,7 +941,8 @@ class BrowserViewModel(
                                 totalCount = totalCount,
                                 hasMore = hasMore,
                                 isLoading = false,
-                                errorMessage = null
+                                errorMessage = null,
+                                pendingScroll = createScrollRequest(0, 0)
                             )
                         }
                         break
@@ -630,7 +1025,8 @@ class BrowserViewModel(
                                 totalCount = totalCount,
                                 hasMore = hasMore,
                                 isLoading = false,
-                                errorMessage = null
+                                errorMessage = null,
+                                pendingScroll = createScrollRequest(0, 0)
                             )
                         }
                         break
@@ -651,7 +1047,8 @@ class BrowserViewModel(
      * a single main BT video, surfacing its local cover directly on the folder card.
      */
     private fun resolveSubfolderSingleCovers(items: List<CloudItem>, settings: UserSettings) {
-        viewModelScope.launch {
+        resolveFolderCoversJob?.cancel()
+        resolveFolderCoversJob = viewModelScope.launch {
             val dirs = items.filter { it.isDirectory }
             val coverMap = mutableMapOf<String, CloudItem>()
             for (dir in dirs) {
@@ -678,7 +1075,9 @@ class BrowserViewModel(
      */
     private fun scheduleAutoCoverExtraction() {
         val state = _uiState.value
-        if (!state.settings.autoExtractCovers ||
+        if (isPausedForPlayback ||
+            isPausedForPreview ||
+            !state.settings.autoExtractCovers ||
             state.isPrefetchingFolderCovers ||
             autoCoverPausedByRiskControl
         ) {
@@ -694,7 +1093,9 @@ class BrowserViewModel(
                 }
                 while (isActive) {
                     val current = _uiState.value
-                    if (!current.settings.autoExtractCovers ||
+                    if (isPausedForPlayback ||
+                        isPausedForPreview ||
+                        !current.settings.autoExtractCovers ||
                         current.isPrefetchingFolderCovers ||
                         autoCoverPausedByRiskControl
                     ) {
@@ -954,34 +1355,54 @@ class BrowserViewModel(
     }
 
     fun reloadLocalStateAfterPlayback() {
+        isPausedForPlayback = false
         val state = _uiState.value
         val cid = state.currentCid
         refreshCoverCacheStats()
         viewModelScope.launch {
-            if (state.isRemoteSearchActive || state.isRecursiveVideoActive) {
-                _uiState.update { s ->
-                    val refreshedRaw = s.rawItems.map { item ->
-                        if (item.isDirectory) item
-                        else item.copy(localCoverPath = repository.getLocalCoverPath(item.coverCacheKey))
+            if (state.rawItems.isNotEmpty()) {
+                val refreshedRaw = repository.refreshItemsLocalState(state.rawItems)
+                val refreshedFolderCovers = if (state.folderCoverMap.isNotEmpty()) {
+                    val refreshedValues = repository.refreshItemsLocalState(state.folderCoverMap.values.toList())
+                        .associateBy { it.id }
+                    state.folderCoverMap.mapValues { (_, video) ->
+                        refreshedValues[video.id] ?: video
                     }
-                    s.copy(
-                        rawItems = refreshedRaw,
-                        displayItems = processItemsForCurrentMode(refreshedRaw, s.settings, s.isRecursiveVideoActive)
-                    )
+                } else {
+                    state.folderCoverMap
+                }
+                _uiState.update { s ->
+                    if (s.currentCid != cid ||
+                        s.isRemoteSearchActive != state.isRemoteSearchActive ||
+                        s.isRecursiveVideoActive != state.isRecursiveVideoActive
+                    ) {
+                        s
+                    } else {
+                        s.copy(
+                            rawItems = refreshedRaw,
+                            displayItems = processItemsForCurrentMode(refreshedRaw, s.settings, s.isRecursiveVideoActive),
+                            folderCoverMap = refreshedFolderCovers
+                        )
+                    }
+                }
+                if (!state.isRemoteSearchActive && !state.isRecursiveVideoActive) {
+                    resolveSubfolderSingleCovers(refreshedRaw, _uiState.value.settings)
                 }
                 scheduleAutoCoverExtraction()
                 return@launch
             }
-            val cached = repository.getCachedFolderItems(cid)
-            if (cached.isNotEmpty()) {
-                _uiState.update { s ->
-                    s.copy(
-                        rawItems = cached,
-                        displayItems = processItemsForCurrentMode(cached, s.settings, isRecursiveVideo = false)
-                    )
+            if (!state.isRemoteSearchActive && !state.isRecursiveVideoActive) {
+                val cached = repository.getCachedFolderItems(cid)
+                if (cached.isNotEmpty()) {
+                    _uiState.update { s ->
+                        s.copy(
+                            rawItems = cached,
+                            displayItems = processItemsForCurrentMode(cached, s.settings, isRecursiveVideo = false)
+                        )
+                    }
+                    resolveSubfolderSingleCovers(cached, _uiState.value.settings)
+                    scheduleAutoCoverExtraction()
                 }
-                resolveSubfolderSingleCovers(cached, _uiState.value.settings)
-                scheduleAutoCoverExtraction()
             }
         }
     }
@@ -1069,20 +1490,25 @@ class BrowserViewModel(
     }
 
     fun clearCoverCache() {
+        stopCardPreview(resumeAutoCover = false)
         stopCoverJobs()
         failedCoverKeys.clear()
         repository.clearCoverCache()
         refreshCoverCacheStats()
         _uiState.update { state ->
+            val clearedRaw = state.rawItems.map { item ->
+                if (item.isDirectory) item else item.copy(localCoverPath = null)
+            }
             val clearedFolderMap = state.folderCoverMap.mapValues { (_, video) ->
                 video.copy(localCoverPath = null)
             }
             state.copy(
+                rawItems = clearedRaw,
+                displayItems = processItemsForCurrentMode(clearedRaw, state.settings, state.isRecursiveVideoActive),
                 folderCoverMap = clearedFolderMap,
                 toastMessage = "已清理本地封面缓存"
             )
         }
-        reloadLocalStateAfterPlayback()
     }
 
     fun logout(onDone: () -> Unit) {
@@ -1107,9 +1533,11 @@ class BrowserViewModel(
     }
 
     private fun cancelTransientJobs() {
+        stopCardPreview(resumeAutoCover = false)
         searchDebounceJob?.cancel()
         loadJob?.cancel()
         loadMoreJob?.cancel()
+        resolveFolderCoversJob?.cancel()
         stopCoverJobs()
     }
 

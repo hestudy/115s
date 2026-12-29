@@ -66,6 +66,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -74,6 +75,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -124,6 +128,7 @@ fun LoginScreen(
     onLoginSuccess: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
     var selectedTab by remember { mutableIntStateOf(0) }
     var toastMessage by remember { mutableStateOf<String?>(null) }
 
@@ -131,6 +136,30 @@ fun LoginScreen(
         if (state.isLoggedIn) {
             onLoginSuccess()
         }
+    }
+
+    LaunchedEffect(selectedTab) {
+        if (selectedTab == 0) {
+            viewModel.resumePollingIfNeeded()
+        } else {
+            viewModel.stopPolling()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, selectedTab) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> if (selectedTab == 0) viewModel.resumePollingIfNeeded()
+                Lifecycle.Event.ON_STOP -> viewModel.stopPolling()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    BackHandler(enabled = selectedTab != 0) {
+        selectedTab = 0
     }
 
     LaunchedEffect(toastMessage) {
@@ -515,11 +544,12 @@ private fun QrLoginContent(
                 onClick = {
                     val bmp = state.qrBitmap ?: return@LiquidGlassPill
                     scope.launch {
-                        val saved = saveOrShareQrBitmap(context, bmp)
-                        onToast(
-                            if (saved) "已保存至相册，可打开 115 扫一扫选图"
-                            else "已调起分享，可保存或发送扫码"
-                        )
+                        val message = when (saveOrShareQrBitmap(context, bmp)) {
+                            QrSaveResult.SAVED -> "已保存至相册，可打开 115 扫一扫选图"
+                            QrSaveResult.SHARED -> "已调起分享，可保存或发送扫码"
+                            QrSaveResult.FAILED -> "保存或分享二维码失败，请重试"
+                        }
+                        onToast(message)
                     }
                 },
                 modifier = Modifier
@@ -587,6 +617,16 @@ private fun WebViewLoginContent(
 
     BackHandler(enabled = canGoBack) {
         webViewRef?.goBack()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.let { wv ->
+                wv.stopLoading()
+                wv.destroy()
+            }
+            webViewRef = null
+        }
     }
 
     Column(
@@ -791,11 +831,15 @@ private fun WebViewLoginContent(
     }
 }
 
+private enum class QrSaveResult {
+    SAVED, SHARED, FAILED
+}
+
 /**
  * Saves the QR code with a generous white quiet-zone border to the gallery (API 29+ zero-permission),
  * or falls back to a system share sheet on older Android versions.
  */
-private suspend fun saveOrShareQrBitmap(context: Context, qrBitmap: Bitmap): Boolean = withContext(Dispatchers.IO) {
+private suspend fun saveOrShareQrBitmap(context: Context, qrBitmap: Bitmap): QrSaveResult = withContext(Dispatchers.IO) {
     val padding = (qrBitmap.width * 0.14f).toInt().coerceAtLeast(48)
     val outSize = qrBitmap.width + padding * 2
     val framed = Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
@@ -821,7 +865,7 @@ private suspend fun saveOrShareQrBitmap(context: Context, qrBitmap: Bitmap): Boo
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
-                return@withContext true
+                return@withContext QrSaveResult.SAVED
             }
         }
 
@@ -840,9 +884,9 @@ private suspend fun saveOrShareQrBitmap(context: Context, qrBitmap: Bitmap): Boo
         withContext(Dispatchers.Main) {
             context.startActivity(Intent.createChooser(shareIntent, "保存或分享 115 登录二维码"))
         }
-        false
+        QrSaveResult.SHARED
     } catch (_: Exception) {
-        false
+        QrSaveResult.FAILED
     } finally {
         framed.recycle()
     }

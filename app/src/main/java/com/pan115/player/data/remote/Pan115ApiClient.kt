@@ -34,6 +34,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
@@ -423,6 +424,25 @@ class Pan115ApiClient(
         }
     }
 
+    /**
+     * Lightweight preview stream resolver for list-card long-press previews:
+     * 1. Prefers the lowest-bitrate 115 HLS m3u8 variant (avoids hitting downurl and minimizes bandwidth).
+     * 2. Falls back to the original direct download stream for cold untranscoded BT videos.
+     */
+    suspend fun fetchCardPreviewStream(pickCode: String): VideoStreamSource? = withContext(Dispatchers.IO) {
+        val cred = requireCredential()
+        val hlsStreams = runCatching {
+            rateLimiter.withPermit { fetchHlsVariants(pickCode, cred) }
+        }.onFailure {
+            if (it is Pan115Exception.RiskControlRequired || it is Pan115Exception.AuthExpired) throw it
+        }.getOrDefault(emptyList())
+        M3u8Parser.selectPreviewStream(hlsStreams)?.let { return@withContext it }
+
+        rateLimiter.withPermit {
+            fetchOriginalDownloadStream(pickCode, cred)
+        }
+    }
+
     private data class VideoMeta(
         val title: String,
         val thumbUrl: String,
@@ -451,9 +471,10 @@ class Pan115ApiClient(
     }
 
     private fun fetchHlsVariants(pickCode: String, cred: Pan115Credential): List<VideoStreamSource> {
+        val safePickCode = URLEncoder.encode(pickCode.trim(), Charsets.UTF_8.name())
         val candidates = listOf(
-            String.format(Locale.US, endpoints.videoM3u8PrimaryTemplate, pickCode),
-            String.format(Locale.US, endpoints.videoM3u8FallbackTemplate, pickCode)
+            String.format(Locale.US, endpoints.videoM3u8PrimaryTemplate, safePickCode),
+            String.format(Locale.US, endpoints.videoM3u8FallbackTemplate, safePickCode)
         )
         val playHeaders = basePlayHeaders(cred)
         for (playlistUrl in candidates) {
@@ -469,9 +490,26 @@ class Pan115ApiClient(
 
     private fun fetchOriginalDownloadStream(pickCode: String, cred: Pan115Credential): VideoStreamSource? {
         // Primary: Chrome downurl API with M115 RSA+XOR encryption
-        fetchChromeDownUrl(pickCode, cred)?.let { return it }
+        val chromeStream = try {
+            fetchChromeDownUrl(pickCode, cred)
+        } catch (e: Pan115Exception.AuthExpired) {
+            throw e
+        } catch (e: Pan115Exception.RiskControlRequired) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        chromeStream?.let { return it }
         // Fallback: Android downurl API
-        return fetchAndroidDownUrl(pickCode, cred)
+        return try {
+            fetchAndroidDownUrl(pickCode, cred)
+        } catch (e: Pan115Exception.AuthExpired) {
+            throw e
+        } catch (e: Pan115Exception.RiskControlRequired) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun fetchChromeDownUrl(pickCode: String, cred: Pan115Credential): VideoStreamSource? {
@@ -484,8 +522,8 @@ class Pan115ApiClient(
         val ua = resolveDownUrlUserAgent(cred.userAgent)
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", ua)
-            .header("Cookie", cred.toCookieHeader())
+            .header("User-Agent", sanitizeHeaderValue(ua))
+            .header("Cookie", sanitizeHeaderValue(cred.toCookieHeader()))
             .header("Referer", Pan115Constants.REFERER_115)
             .post(FormBody.Builder().add("data", encoded).build())
             .build()
@@ -535,8 +573,8 @@ class Pan115ApiClient(
         val ua = resolveDownUrlUserAgent(cred.userAgent)
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", ua)
-            .header("Cookie", cred.toCookieHeader())
+            .header("User-Agent", sanitizeHeaderValue(ua))
+            .header("Cookie", sanitizeHeaderValue(cred.toCookieHeader()))
             .header("Referer", Pan115Constants.REFERER_115)
             .post(FormBody.Builder().add("data", encoded).build())
             .build()
@@ -661,11 +699,14 @@ class Pan115ApiClient(
         return cred
     }
 
+    private fun sanitizeHeaderValue(value: String): String =
+        value.replace(Regex("[\\r\\n\\u0000-\\u001F\\u007F]"), "").trim()
+
     private fun authedRequestBuilder(url: String, cred: Pan115Credential): Request.Builder =
         Request.Builder()
             .url(url)
-            .header("User-Agent", cred.userAgent.ifBlank { Pan115Constants.DEFAULT_USER_AGENT })
-            .header("Cookie", cred.toCookieHeader())
+            .header("User-Agent", sanitizeHeaderValue(cred.userAgent.ifBlank { Pan115Constants.DEFAULT_USER_AGENT }))
+            .header("Cookie", sanitizeHeaderValue(cred.toCookieHeader()))
             .header("Referer", Pan115Constants.REFERER_115)
 
     private fun executeJson(request: Request): JsonObject = executeJsonWithCookies(request).first
@@ -679,8 +720,15 @@ class Pan115ApiClient(
         response.use { resp ->
             val bodyStr = resp.body?.string().orEmpty()
             val setCookies = resp.headers("Set-Cookie")
-            if (resp.code == 401 || resp.code == 403) {
-                throw Pan115Exception.AuthExpired("请求被拒绝 (HTTP ${resp.code})")
+            if (resp.code == 401) {
+                throw Pan115Exception.AuthExpired("登录凭证已失效 (HTTP 401)")
+            }
+            if (resp.code == 403) {
+                val parsed403 = runCatching { json.parseToJsonElement(bodyStr).jsonObject }.getOrNull()
+                if (parsed403 != null) {
+                    checkBasicError(parsed403)
+                }
+                throw Pan115Exception.ApiError(403, "请求被拒绝或触发限流 (HTTP 403)")
             }
             if (!resp.isSuccessful) {
                 throw Pan115Exception.NetworkError("服务器返回错误 (HTTP ${resp.code})")

@@ -33,9 +33,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -84,6 +86,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -111,6 +114,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.pan115.player.data.local.PlaybackHistoryEntity
 import com.pan115.player.data.model.CloudItem
@@ -143,14 +149,17 @@ import com.pan115.player.ui.theme.VipAmber
 import com.pan115.player.ui.update.UpdateUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import okhttp3.OkHttpClient
 import java.io.File
 
 @Composable
 fun BrowserScreen(
     viewModel: BrowserViewModel,
     updateState: UpdateUiState = UpdateUiState(),
+    gridState: LazyGridState = rememberLazyGridState(),
+    mediaOkHttpClient: OkHttpClient? = null,
     onCheckForUpdate: () -> Unit = {},
-    onPlayVideo: (CloudItem) -> Unit,
+    onPlayVideo: (CloudItem, List<CloudItem>) -> Unit,
     onPlayHistory: (PlaybackHistoryEntity) -> Unit,
     onRequireLogin: () -> Unit
 ) {
@@ -169,24 +178,39 @@ fun BrowserScreen(
         credential = credential,
         recentHistory = recentHistory,
         updateState = updateState,
+        gridState = gridState,
+        mediaOkHttpClient = mediaOkHttpClient,
         onNavigateUp = { viewModel.navigateUp() },
         onNavigateBreadcrumb = viewModel::navigateToBreadcrumb,
         onOpenFolder = viewModel::openFolder,
-        onPlayVideo = onPlayVideo,
-        onPlayHistory = onPlayHistory,
+        onPlayVideo = { item ->
+            viewModel.stopCardPreview(resumeAutoCover = false)
+            val playablePlaylist = state.visibleItems.filter { !it.isDirectory && it.isVideo && it.pickCode.isNotBlank() }
+            onPlayVideo(item, playablePlaylist)
+        },
+        onPlayHistory = { hist ->
+            viewModel.stopCardPreview(resumeAutoCover = false)
+            onPlayHistory(hist)
+        },
+        onStartCardPreview = viewModel::startCardPreview,
+        onStopCardPreview = { viewModel.stopCardPreview() },
+        onFallbackCardPreviewToKeyframes = viewModel::fallbackCardPreviewToKeyframes,
         onRemoveHistory = viewModel::removeHistoryItem,
+        onClearPlaybackHistory = viewModel::clearPlaybackHistory,
         onRefresh = viewModel::refreshCurrentFolder,
         onLoadMore = viewModel::loadMore,
         onSearchQueryChange = viewModel::updateSearchQuery,
         onSubmitSearch = viewModel::submitSearch,
         onItemFilterChange = viewModel::updateItemFilter,
+        onResetSearchAndFilter = viewModel::resetSearchAndFilter,
         onVisibleItemIdsChanged = viewModel::updateVisibleItemIds,
+        onScrollPositionChanged = viewModel::updateScrollPosition,
+        onConsumePendingScroll = viewModel::consumePendingScroll,
         onPrefetchCovers = { viewModel.prefetchSubfolderCovers() },
         onCycleViewMode = viewModel::cycleGridColumns,
         onSetViewMode = viewModel::setGridColumns,
         onToggleFilterNonVideo = viewModel::updateFilterNonVideo,
         onSelectMinSizeMb = viewModel::updateMinVideoSizeMb,
-        onToggleFolderImageCover = viewModel::updateUseFolderImageCover,
         onToggleAutoExtractCovers = viewModel::updateAutoExtractCovers,
         onTogglePreferOriginal = viewModel::updatePreferOriginal,
         onSelectLongPressSpeed = viewModel::updateLongPressBoostSpeed,
@@ -210,18 +234,27 @@ fun BrowserScreenContent(
     recentHistory: List<PlaybackHistoryEntity>,
     updateState: UpdateUiState = UpdateUiState(),
     initialShowSettings: Boolean = false,
+    gridState: LazyGridState = rememberLazyGridState(),
+    mediaOkHttpClient: OkHttpClient? = null,
     onNavigateUp: () -> Unit,
     onNavigateBreadcrumb: (Int) -> Unit,
     onOpenFolder: (CloudItem) -> Unit,
     onPlayVideo: (CloudItem) -> Unit,
     onPlayHistory: (PlaybackHistoryEntity) -> Unit,
+    onStartCardPreview: (String, CloudItem) -> Unit = { _, _ -> },
+    onStopCardPreview: () -> Unit = {},
+    onFallbackCardPreviewToKeyframes: () -> Unit = {},
     onRemoveHistory: (String) -> Unit,
+    onClearPlaybackHistory: () -> Unit = {},
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSubmitSearch: () -> Unit = {},
     onItemFilterChange: (BrowserItemFilter) -> Unit,
+    onResetSearchAndFilter: (() -> Unit)? = null,
     onVisibleItemIdsChanged: (List<String>) -> Unit = {},
+    onScrollPositionChanged: (Int, Int) -> Unit = { _, _ -> },
+    onConsumePendingScroll: (Long) -> Unit = {},
     onPrefetchCovers: () -> Unit,
     onCycleViewMode: () -> Unit,
     onSetViewMode: (Int) -> Unit,
@@ -242,11 +275,16 @@ fun BrowserScreenContent(
     onLogout: () -> Unit
 ) {
     var showSettingsSheet by remember { mutableStateOf(initialShowSettings) }
-    var isSearchExpanded by remember { mutableStateOf(false) }
+    var isSearchExpanded by remember {
+        mutableStateOf(state.searchQuery.isNotEmpty() || state.isRemoteSearchActive)
+    }
+    var searchFocusRequestToken by remember { mutableStateOf(0) }
+    var exitArmed by remember { mutableStateOf(false) }
+    var localToastMessage by remember { mutableStateOf<String?>(null) }
     val searchFocusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(isSearchExpanded) {
-        if (isSearchExpanded) {
+    LaunchedEffect(searchFocusRequestToken) {
+        if (searchFocusRequestToken > 0 && isSearchExpanded) {
             delay(80L)
             runCatching { searchFocusRequester.requestFocus() }
         }
@@ -265,27 +303,110 @@ fun BrowserScreenContent(
         }
     }
 
-    BackHandler(enabled = isSearchExpanded || !state.isAtRoot) {
-        if (isSearchExpanded) {
-            isSearchExpanded = false
-            onSearchQueryChange("")
-        } else {
-            onNavigateUp()
+    LaunchedEffect(localToastMessage) {
+        if (localToastMessage != null) {
+            delay(2000L)
+            localToastMessage = null
+        }
+    }
+
+    LaunchedEffect(exitArmed) {
+        if (exitArmed) {
+            delay(2000L)
+            exitArmed = false
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val haptic = LocalHapticFeedback.current
+    val hasInAppBackAction = state.cardPreview != null ||
+        isSearchExpanded ||
+        state.searchQuery.isNotBlank() ||
+        state.isRemoteSearchActive ||
+        state.itemFilter != BrowserItemFilter.ALL ||
+        !state.isAtRoot
+
+    LaunchedEffect(hasInAppBackAction) {
+        if (hasInAppBackAction) {
+            exitArmed = false
+        }
+    }
+
+    val latestOnStopCardPreview by rememberUpdatedState(onStopCardPreview)
+    val latestHasCardPreview by rememberUpdatedState(state.cardPreview != null)
+
+    // Stop active card preview automatically when scrolling or app goes to background
+    LaunchedEffect(gridState) {
+        snapshotFlow { gridState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                if (scrolling && latestHasCardPreview) {
+                    latestOnStopCardPreview()
+                }
+            }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                latestOnStopCardPreview()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    BackHandler(enabled = hasInAppBackAction || !exitArmed) {
+        when {
+            state.cardPreview != null -> {
+                onStopCardPreview()
+            }
+            isSearchExpanded || state.searchQuery.isNotBlank() || state.isRemoteSearchActive -> {
+                isSearchExpanded = false
+                onSearchQueryChange("")
+            }
+            state.itemFilter != BrowserItemFilter.ALL -> {
+                onItemFilterChange(BrowserItemFilter.ALL)
+            }
+            !state.isAtRoot -> {
+                onNavigateUp()
+            }
+            else -> {
+                exitArmed = true
+                localToastMessage = "再按一次返回退出应用"
+            }
         }
     }
 
     val visibleItems = state.visibleItems
     val gridCols = state.settings.gridColumns.coerceIn(1, 3)
     val pullRefreshState = rememberPullToRefreshState()
-    val gridState = rememberLazyGridState()
+    val isGridVisible = !(state.isLoading && state.displayItems.isEmpty()) &&
+        !(state.errorMessage != null && state.displayItems.isEmpty())
 
     val latestState by rememberUpdatedState(state)
     val latestVisibleItems by rememberUpdatedState(visibleItems)
     val latestOnLoadMore by rememberUpdatedState(onLoadMore)
     val latestOnVisibleItemIdsChanged by rememberUpdatedState(onVisibleItemIdsChanged)
+    val latestOnScrollPositionChanged by rememberUpdatedState(onScrollPositionChanged)
+    val latestOnConsumePendingScroll by rememberUpdatedState(onConsumePendingScroll)
 
-    LaunchedEffect(state.currentCid, state.itemFilter, state.isRemoteSearchActive) {
-        gridState.scrollToItem(0)
+    LaunchedEffect(state.pendingScroll?.id, isGridVisible) {
+        val request = state.pendingScroll ?: return@LaunchedEffect
+        if (!isGridVisible) return@LaunchedEffect
+        gridState.scrollToItem(request.index, request.offset)
+        latestOnConsumePendingScroll(request.id)
+    }
+
+    LaunchedEffect(gridState, isGridVisible) {
+        if (!isGridVisible) return@LaunchedEffect
+        snapshotFlow {
+            gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+        }
+            .distinctUntilChanged()
+            .collect { (index, offset) ->
+                latestOnScrollPositionChanged(index, offset)
+            }
     }
 
     LaunchedEffect(gridState) {
@@ -408,6 +529,8 @@ fun BrowserScreenContent(
                         if (subtitle.isNotEmpty()) {
                             Text(
                                 text = subtitle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.labelSmall.merge(
                                     TextStyle(fontFeatureSettings = "tnum")
                                 ),
@@ -421,7 +544,10 @@ fun BrowserScreenContent(
                             LiquidGlassIconButton(
                                 icon = Icons.Default.Search,
                                 contentDescription = "搜索当前目录",
-                                onClick = { isSearchExpanded = true },
+                                onClick = {
+                                    isSearchExpanded = true
+                                    searchFocusRequestToken++
+                                },
                                 active = state.searchQuery.isNotBlank(),
                                 size = 36.dp,
                                 touchTargetSize = 44.dp,
@@ -749,14 +875,15 @@ fun BrowserScreenContent(
                             state.searchQuery.isBlank() &&
                             state.itemFilter == BrowserItemFilter.ALL
                         ) {
-                            item(span = { GridItemSpan(maxLineSpan) }) {
+                            item(key = "recent_history_section", span = { GridItemSpan(maxLineSpan) }) {
                                 RecentHistorySection(
                                     history = recentHistory,
                                     onPlayHistory = onPlayHistory,
-                                    onRemoveHistory = onRemoveHistory
+                                    onRemoveHistory = onRemoveHistory,
+                                    onClearHistory = onClearPlaybackHistory
                                 )
                             }
-                            item(span = { GridItemSpan(maxLineSpan) }) {
+                            item(key = "cloud_dirs_header", span = { GridItemSpan(maxLineSpan) }) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.padding(start = 4.dp, top = 4.dp)
@@ -815,45 +942,93 @@ fun BrowserScreenContent(
                                     rawItemCount = state.rawItems.size,
                                     btFilterActive = state.settings.filterNonVideoFiles,
                                     onResetSearchAndFilter = {
-                                        onSearchQueryChange("")
-                                        onItemFilterChange(BrowserItemFilter.ALL)
+                                        isSearchExpanded = false
+                                        if (onResetSearchAndFilter != null) {
+                                            onResetSearchAndFilter()
+                                        } else {
+                                            onSearchQueryChange("")
+                                            onItemFilterChange(BrowserItemFilter.ALL)
+                                        }
                                     },
                                     onDisableBtFilter = { onToggleFilterNonVideo(false) }
                                 )
                             }
                         } else {
                             items(visibleItems, key = { it.id }) { item ->
+                                val activePreview = state.cardPreview?.takeIf { it.itemId == item.id }
                                 if (gridCols == 1) {
                                     if (item.isDirectory) {
+                                        val singleVideo = state.folderCoverMap[item.id]
                                         FolderListRow(
                                             folder = item,
-                                            singleMainVideo = state.folderCoverMap[item.id],
+                                            singleMainVideo = singleVideo,
+                                            activePreview = activePreview,
+                                            mediaOkHttpClient = mediaOkHttpClient,
                                             onOpenFolder = { onOpenFolder(item) },
                                             onQuickPlayVideo = onPlayVideo,
+                                            onLongPressPreview = singleVideo?.takeIf { it.pickCode.isNotBlank() }?.let { v ->
+                                                {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onStartCardPreview(item.id, v)
+                                                }
+                                            },
+                                            onStopPreview = onStopCardPreview,
+                                            onHlsFallback = onFallbackCardPreviewToKeyframes,
                                             modifier = Modifier.animateItem()
                                         )
                                     } else {
                                         VideoListRow(
                                             item = item,
+                                            activePreview = activePreview,
+                                            mediaOkHttpClient = mediaOkHttpClient,
                                             onClick = { onPlayVideo(item) },
+                                            onLongPressPreview = if (item.isVideo && item.pickCode.isNotBlank()) {
+                                                {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onStartCardPreview(item.id, item)
+                                                }
+                                            } else null,
+                                            onStopPreview = onStopCardPreview,
+                                            onHlsFallback = onFallbackCardPreviewToKeyframes,
                                             modifier = Modifier.animateItem()
                                         )
                                     }
                                 } else {
                                     if (item.isDirectory) {
+                                        val singleVideo = state.folderCoverMap[item.id]
                                         FolderCard(
                                             folder = item,
-                                            singleMainVideo = state.folderCoverMap[item.id],
+                                            singleMainVideo = singleVideo,
+                                            activePreview = activePreview,
+                                            mediaOkHttpClient = mediaOkHttpClient,
                                             compact = gridCols == 3,
                                             onOpenFolder = { onOpenFolder(item) },
                                             onQuickPlayVideo = onPlayVideo,
+                                            onLongPressPreview = singleVideo?.takeIf { it.pickCode.isNotBlank() }?.let { v ->
+                                                {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onStartCardPreview(item.id, v)
+                                                }
+                                            },
+                                            onStopPreview = onStopCardPreview,
+                                            onHlsFallback = onFallbackCardPreviewToKeyframes,
                                             modifier = Modifier.animateItem()
                                         )
                                     } else {
                                         VideoCoverCard(
                                             item = item,
+                                            activePreview = activePreview,
+                                            mediaOkHttpClient = mediaOkHttpClient,
                                             compact = gridCols == 3,
                                             onClick = { onPlayVideo(item) },
+                                            onLongPressPreview = if (item.isVideo && item.pickCode.isNotBlank()) {
+                                                {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onStartCardPreview(item.id, item)
+                                                }
+                                            } else null,
+                                            onStopPreview = onStopCardPreview,
+                                            onHlsFallback = onFallbackCardPreviewToKeyframes,
                                             modifier = Modifier.animateItem()
                                         )
                                     }
@@ -897,8 +1072,9 @@ fun BrowserScreenContent(
             }
         }
 
+        val activeToastMessage = state.toastMessage ?: localToastMessage
         AnimatedVisibility(
-            visible = state.toastMessage != null,
+            visible = activeToastMessage != null,
             enter = fadeIn() + slideInVertically { it / 2 },
             exit = fadeOut() + slideOutVertically { it / 2 },
             modifier = Modifier
@@ -907,7 +1083,7 @@ fun BrowserScreenContent(
                 .padding(horizontal = 20.dp, vertical = 22.dp)
         ) {
             LiquidGlassToast(
-                message = state.toastMessage.orEmpty(),
+                message = activeToastMessage.orEmpty(),
                 icon = Icons.Default.CheckCircle,
                 accentColor = EmeraldOk
             )
@@ -921,6 +1097,7 @@ fun BrowserScreenContent(
             updateState = updateState,
             coverCacheCount = state.coverCacheCount,
             coverCacheBytes = state.coverCacheBytes,
+            historyCount = recentHistory.size,
             onDismiss = { showSettingsSheet = false },
             onToggleFilterNonVideo = onToggleFilterNonVideo,
             onSelectMinSizeMb = onSelectMinSizeMb,
@@ -937,6 +1114,10 @@ fun BrowserScreenContent(
             },
             onClearCoverCache = {
                 onClearCoverCache()
+                showSettingsSheet = false
+            },
+            onClearPlaybackHistory = {
+                onClearPlaybackHistory()
                 showSettingsSheet = false
             },
             onLogout = {
@@ -1099,6 +1280,7 @@ private fun BreadcrumbBar(
                 ) {
                     Box(
                         modifier = Modifier
+                            .widthIn(max = 180.dp)
                             .clip(RoundedCornerShape(50))
                             .background(if (isLast) SkyAccent.copy(alpha = 0.22f) else GlassFillSubtle)
                             .border(
@@ -1135,24 +1317,54 @@ private fun BreadcrumbBar(
 private fun RecentHistorySection(
     history: List<PlaybackHistoryEntity>,
     onPlayHistory: (PlaybackHistoryEntity) -> Unit,
-    onRemoveHistory: (String) -> Unit
+    onRemoveHistory: (String) -> Unit,
+    onClearHistory: () -> Unit = {}
 ) {
+    var confirmClearPending by remember { mutableStateOf(false) }
+    LaunchedEffect(confirmClearPending) {
+        if (confirmClearPending) {
+            delay(3000L)
+            confirmClearPending = false
+        }
+    }
+
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = 4.dp, bottom = 8.dp, top = 2.dp)
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 4.dp, end = 2.dp, bottom = 8.dp, top = 2.dp)
         ) {
-            Icon(
-                imageVector = Icons.Default.History,
-                contentDescription = null,
-                tint = IceCyan,
-                modifier = Modifier.size(17.dp)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = "继续观看",
-                style = MaterialTheme.typography.titleSmall,
-                color = TextPrimary
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.History,
+                    contentDescription = null,
+                    tint = IceCyan,
+                    modifier = Modifier.size(17.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "继续观看",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = TextPrimary
+                )
+            }
+            LiquidGlassPill(
+                label = if (confirmClearPending) "确认清空" else "清空",
+                selected = confirmClearPending,
+                destructive = confirmClearPending,
+                minHeight = 28.dp,
+                horizontalPadding = 10.dp,
+                onClick = {
+                    if (confirmClearPending) {
+                        confirmClearPending = false
+                        onClearHistory()
+                    } else {
+                        confirmClearPending = true
+                    }
+                },
+                modifier = Modifier.testTag("btn_clear_recent_history")
             )
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1288,16 +1500,24 @@ private fun RecentHistorySection(
 private fun FolderCard(
     folder: CloudItem,
     singleMainVideo: CloudItem?,
+    activePreview: CardPreviewState?,
+    mediaOkHttpClient: OkHttpClient?,
     compact: Boolean,
     onOpenFolder: () -> Unit,
     onQuickPlayVideo: (CloudItem) -> Unit,
+    onLongPressPreview: (() -> Unit)?,
+    onStopPreview: () -> Unit,
+    onHlsFallback: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LiquidGlassSurface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         tintColor = GlassFillDark,
-        onClick = onOpenFolder
+        accentTint = if (activePreview != null) IceCyan else SkyAccent,
+        highlightIntensity = if (activePreview != null) 1.4f else 1.0f,
+        onClick = onOpenFolder,
+        onLongClick = onLongPressPreview
     ) {
         Column {
             Box(
@@ -1316,41 +1536,43 @@ private fun FolderCard(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(Color.Black.copy(alpha = 0.12f), Color.Black.copy(alpha = 0.62f))
+                    if (activePreview == null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(Color.Black.copy(alpha = 0.12f), Color.Black.copy(alpha = 0.62f))
+                                    )
                                 )
-                            )
-                    )
-                    LiquidGlassIconButton(
-                        icon = Icons.Default.PlayArrow,
-                        contentDescription = "一键播放",
-                        onClick = { onQuickPlayVideo(singleMainVideo) },
-                        size = if (compact) 32.dp else 36.dp,
-                        touchTargetSize = 40.dp,
-                        iconSize = if (compact) 17.dp else 20.dp,
-                        tint = Color.White,
-                        active = true,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(6.dp)
-                    )
-                    Text(
-                        text = "BT 目录",
-                        color = Color.White,
-                        style = MicroBadgeTextStyle,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(6.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(GlassFillHud)
-                            .border(0.75.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(6.dp))
-                            .padding(horizontal = 6.dp, vertical = 3.dp)
-                    )
+                        )
+                        LiquidGlassIconButton(
+                            icon = Icons.Default.PlayArrow,
+                            contentDescription = "一键播放",
+                            onClick = { onQuickPlayVideo(singleMainVideo) },
+                            size = if (compact) 32.dp else 36.dp,
+                            touchTargetSize = 40.dp,
+                            iconSize = if (compact) 17.dp else 20.dp,
+                            tint = Color.White,
+                            active = true,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(6.dp)
+                        )
+                        Text(
+                            text = "BT 目录",
+                            color = Color.White,
+                            style = MicroBadgeTextStyle,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(6.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(GlassFillHud)
+                                .border(0.75.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                        )
+                    }
                 } else {
                     Box(
                         modifier = Modifier
@@ -1367,6 +1589,16 @@ private fun FolderCard(
                             modifier = Modifier.size(if (compact) 24.dp else 28.dp)
                         )
                     }
+                }
+
+                if (activePreview != null) {
+                    CardVideoPreviewLayer(
+                        preview = activePreview,
+                        mediaOkHttpClient = mediaOkHttpClient,
+                        compact = compact,
+                        onStop = onStopPreview,
+                        onHlsFallbackRequested = onHlsFallback
+                    )
                 }
             }
             Column(
@@ -1405,15 +1637,25 @@ private fun FolderCard(
 @Composable
 private fun VideoCoverCard(
     item: CloudItem,
+    activePreview: CardPreviewState?,
+    mediaOkHttpClient: OkHttpClient?,
     compact: Boolean,
     onClick: () -> Unit,
+    onLongPressPreview: (() -> Unit)?,
+    onStopPreview: () -> Unit,
+    onHlsFallback: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LiquidGlassSurface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("video_card_${item.id}"),
         shape = RoundedCornerShape(16.dp),
         tintColor = GlassFillDark,
-        onClick = onClick
+        accentTint = if (activePreview != null) IceCyan else SkyAccent,
+        highlightIntensity = if (activePreview != null) 1.4f else 1.0f,
+        onClick = onClick,
+        onLongClick = onLongPressPreview
     ) {
         Column {
             Box(
@@ -1443,69 +1685,79 @@ private fun VideoCoverCard(
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(38.dp)
-                        .align(Alignment.BottomCenter)
-                        .background(
-                            Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.80f)))
-                        )
-                )
-
-                // Top-left definition glass badge
-                item.definitionBadge?.let { badge ->
-                    val isPremium = badge == "4K" || badge == "原画"
-                    Text(
-                        text = badge,
-                        color = if (isPremium) Color(0xFF1F1200) else Color.White,
-                        style = MicroBadgeTextStyle,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(6.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (isPremium) VipAmber else GlassFillHud)
-                            .border(
-                                0.75.dp,
-                                if (isPremium) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.25f),
-                                RoundedCornerShape(6.dp)
-                            )
-                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                if (activePreview != null) {
+                    CardVideoPreviewLayer(
+                        preview = activePreview,
+                        mediaOkHttpClient = mediaOkHttpClient,
+                        compact = compact,
+                        onStop = onStopPreview,
+                        onHlsFallbackRequested = onHlsFallback
                     )
-                }
-
-                // Bottom-right duration glass pill (tabular)
-                val durationLabel = BtFolderProcessor.formatDurationSeconds(item.durationSeconds)
-                if (durationLabel.isNotBlank()) {
-                    Text(
-                        text = durationLabel,
-                        color = Color.White,
-                        fontWeight = FontWeight.Medium,
-                        style = MicroBadgeTextStyle,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(horizontal = 6.dp, vertical = 6.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(GlassFillHud)
-                            .border(0.75.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(6.dp))
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
-                    )
-                }
-
-                val progress = item.playbackProgressFraction
-                if (progress > 0.01f) {
-                    LinearProgressIndicator(
-                        progress = { progress },
+                } else {
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(3.dp)
-                            .align(Alignment.BottomCenter),
-                        color = SkyAccent,
-                        trackColor = Color.White.copy(alpha = 0.22f),
-                        gapSize = 0.dp,
-                        drawStopIndicator = {}
+                            .height(38.dp)
+                            .align(Alignment.BottomCenter)
+                            .background(
+                                Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.80f)))
+                            )
                     )
+
+                    // Top-left definition glass badge
+                    item.definitionBadge?.let { badge ->
+                        val isPremium = badge == "4K" || badge == "原画"
+                        Text(
+                            text = badge,
+                            color = if (isPremium) Color(0xFF1F1200) else Color.White,
+                            style = MicroBadgeTextStyle,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(6.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isPremium) VipAmber else GlassFillHud)
+                                .border(
+                                    0.75.dp,
+                                    if (isPremium) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.25f),
+                                    RoundedCornerShape(6.dp)
+                                )
+                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                        )
+                    }
+
+                    // Bottom-right duration glass pill (tabular)
+                    val durationLabel = BtFolderProcessor.formatDurationSeconds(item.durationSeconds)
+                    if (durationLabel.isNotBlank()) {
+                        Text(
+                            text = durationLabel,
+                            color = Color.White,
+                            fontWeight = FontWeight.Medium,
+                            style = MicroBadgeTextStyle,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(horizontal = 6.dp, vertical = 6.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(GlassFillHud)
+                                .border(0.75.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
+
+                    val progress = item.playbackProgressFraction
+                    if (progress > 0.01f) {
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .align(Alignment.BottomCenter),
+                            color = SkyAccent,
+                            trackColor = Color.White.copy(alpha = 0.22f),
+                            gapSize = 0.dp,
+                            drawStopIndicator = {}
+                        )
+                    }
                 }
             }
 
@@ -1553,15 +1805,23 @@ private fun VideoCoverCard(
 private fun FolderListRow(
     folder: CloudItem,
     singleMainVideo: CloudItem?,
+    activePreview: CardPreviewState?,
+    mediaOkHttpClient: OkHttpClient?,
     onOpenFolder: () -> Unit,
     onQuickPlayVideo: (CloudItem) -> Unit,
+    onLongPressPreview: (() -> Unit)?,
+    onStopPreview: () -> Unit,
+    onHlsFallback: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LiquidGlassSurface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         tintColor = GlassFillDark,
-        onClick = onOpenFolder
+        accentTint = if (activePreview != null) IceCyan else SkyAccent,
+        highlightIntensity = if (activePreview != null) 1.4f else 1.0f,
+        onClick = onOpenFolder,
+        onLongClick = onLongPressPreview
     ) {
         Row(
             modifier = Modifier
@@ -1601,6 +1861,15 @@ private fun FolderListRow(
                             modifier = Modifier.size(22.dp)
                         )
                     }
+                }
+                if (activePreview != null) {
+                    CardVideoPreviewLayer(
+                        preview = activePreview,
+                        mediaOkHttpClient = mediaOkHttpClient,
+                        compact = true,
+                        onStop = onStopPreview,
+                        onHlsFallbackRequested = onHlsFallback
+                    )
                 }
             }
             Spacer(modifier = Modifier.width(12.dp))
@@ -1652,14 +1921,24 @@ private fun FolderListRow(
 @Composable
 private fun VideoListRow(
     item: CloudItem,
+    activePreview: CardPreviewState?,
+    mediaOkHttpClient: OkHttpClient?,
     onClick: () -> Unit,
+    onLongPressPreview: (() -> Unit)?,
+    onStopPreview: () -> Unit,
+    onHlsFallback: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LiquidGlassSurface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("video_row_${item.id}"),
         shape = RoundedCornerShape(16.dp),
         tintColor = GlassFillDark,
-        onClick = onClick
+        accentTint = if (activePreview != null) IceCyan else SkyAccent,
+        highlightIntensity = if (activePreview != null) 1.4f else 1.0f,
+        onClick = onClick,
+        onLongClick = onLongPressPreview
     ) {
         Row(
             modifier = Modifier
@@ -1694,34 +1973,44 @@ private fun VideoListRow(
                     )
                 }
 
-                val durationLabel = BtFolderProcessor.formatDurationSeconds(item.durationSeconds)
-                if (durationLabel.isNotBlank()) {
-                    Text(
-                        text = durationLabel,
-                        color = Color.White,
-                        style = MicroBadgeTextStyle,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(5.dp)
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(GlassFillHud)
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                if (activePreview != null) {
+                    CardVideoPreviewLayer(
+                        preview = activePreview,
+                        mediaOkHttpClient = mediaOkHttpClient,
+                        compact = true,
+                        onStop = onStopPreview,
+                        onHlsFallbackRequested = onHlsFallback
                     )
-                }
+                } else {
+                    val durationLabel = BtFolderProcessor.formatDurationSeconds(item.durationSeconds)
+                    if (durationLabel.isNotBlank()) {
+                        Text(
+                            text = durationLabel,
+                            color = Color.White,
+                            style = MicroBadgeTextStyle,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(5.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(GlassFillHud)
+                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
 
-                val progress = item.playbackProgressFraction
-                if (progress > 0.01f) {
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .align(Alignment.BottomCenter),
-                        color = SkyAccent,
-                        trackColor = Color.White.copy(alpha = 0.22f),
-                        gapSize = 0.dp,
-                        drawStopIndicator = {}
-                    )
+                    val progress = item.playbackProgressFraction
+                    if (progress > 0.01f) {
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .align(Alignment.BottomCenter),
+                            color = SkyAccent,
+                            trackColor = Color.White.copy(alpha = 0.22f),
+                            gapSize = 0.dp,
+                            drawStopIndicator = {}
+                        )
+                    }
                 }
             }
 
@@ -1785,6 +2074,7 @@ private fun BrowserSettingsSheet(
     updateState: UpdateUiState,
     coverCacheCount: Int,
     coverCacheBytes: Long,
+    historyCount: Int = 0,
     onDismiss: () -> Unit,
     onToggleFilterNonVideo: (Boolean) -> Unit,
     onSelectMinSizeMb: (Int) -> Unit,
@@ -1795,15 +2085,24 @@ private fun BrowserSettingsSheet(
     onSelectSort: (FileSortOrder, Boolean) -> Unit,
     onCheckForUpdate: () -> Unit,
     onClearCoverCache: () -> Unit,
+    onClearPlaybackHistory: () -> Unit = {},
     onLogout: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var confirmLogoutPending by remember { mutableStateOf(false) }
+    var confirmClearHistoryPending by remember { mutableStateOf(false) }
 
     LaunchedEffect(confirmLogoutPending) {
         if (confirmLogoutPending) {
             delay(4000L)
             confirmLogoutPending = false
+        }
+    }
+
+    LaunchedEffect(confirmClearHistoryPending) {
+        if (confirmClearHistoryPending) {
+            delay(3500L)
+            confirmClearHistoryPending = false
         }
     }
 
@@ -2110,6 +2409,36 @@ private fun BrowserSettingsSheet(
                     style = MaterialTheme.typography.bodySmall.merge(TextStyle(fontFeatureSettings = "tnum")),
                     color = TextSecondary
                 )
+                if (historyCount > 0) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "本地观看记录：$historyCount 条",
+                            style = MaterialTheme.typography.bodySmall.merge(TextStyle(fontFeatureSettings = "tnum")),
+                            color = TextSecondary
+                        )
+                        LiquidGlassPill(
+                            label = if (confirmClearHistoryPending) "确认清空记录" else "清空观看记录",
+                            selected = confirmClearHistoryPending,
+                            destructive = confirmClearHistoryPending,
+                            icon = Icons.Default.History,
+                            minHeight = 34.dp,
+                            onClick = {
+                                if (confirmClearHistoryPending) {
+                                    confirmClearHistoryPending = false
+                                    onClearPlaybackHistory()
+                                } else {
+                                    confirmClearHistoryPending = true
+                                }
+                            },
+                            modifier = Modifier.testTag("btn_settings_clear_history")
+                        )
+                    }
+                }
             }
 
             // Footer Actions with 2-step Logout Confirmation

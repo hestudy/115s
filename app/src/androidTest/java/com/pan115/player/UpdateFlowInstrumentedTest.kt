@@ -2,6 +2,10 @@ package com.pan115.player
 
 import android.content.Intent
 import android.provider.Settings
+import androidx.test.espresso.Espresso
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -115,5 +119,37 @@ class UpdateFlowInstrumentedTest {
         composeRule.onNodeWithText("正在下载安装包").assertIsDisplayed()
         composeRule.onNodeWithText("50%").assertIsDisplayed()
         composeRule.onNodeWithText("取消下载").assertIsDisplayed()
+    }
+
+    @Test
+    fun updateDialog_consumesBackDuringDownloadWithoutDismissingOrExiting() {
+        var dismissCalls = 0
+        val dialogState by mutableStateOf<UpdateDialogState>(
+            UpdateDialogState.Downloading(
+                release = sampleRelease,
+                progress = DownloadProgress(5_000_000L, 21_000_000L)
+            )
+        )
+        composeRule.setContent {
+            Pan115Theme {
+                LiquidUpdateDialogOverlay(
+                    uiState = UpdateUiState(
+                        currentVersion = "0.1.0",
+                        dialogState = dialogState
+                    ),
+                    onStartDownload = {},
+                    onCancelDownload = {},
+                    onDismiss = { dismissCalls++ },
+                    onInstallPermissionRequired = {},
+                    onInstallError = {}
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        Espresso.pressBack()
+        composeRule.waitForIdle()
+        assertEquals(0, dismissCalls)
+        composeRule.onNodeWithText("正在下载安装包").assertIsDisplayed()
     }
 }

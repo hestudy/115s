@@ -59,11 +59,54 @@ object BtFolderProcessor {
         ascending: Boolean
     ): List<CloudItem> {
         val comparator = when (order) {
-            FileSortOrder.FILE_NAME -> compareBy<CloudItem> { it.name.lowercase(Locale.getDefault()) }
+            FileSortOrder.FILE_NAME -> Comparator<CloudItem> { a, b -> compareNatural(a.name, b.name) }
             FileSortOrder.FILE_SIZE -> compareBy<CloudItem> { it.sizeBytes }
             FileSortOrder.USER_PTIME -> compareBy<CloudItem> { maxOf(it.updatedAtSeconds, it.createdAtSeconds) }
         }
         return if (ascending) items.sortedWith(comparator) else items.sortedWith(comparator.reversed())
+    }
+
+    /**
+     * Natural alphanumeric comparator so TV/anime episodes sort in human order
+     * (e.g., EP1 < EP2 < EP10 instead of EP1 < EP10 < EP2).
+     */
+    internal fun compareNatural(a: String, b: String): Int {
+        var ia = 0
+        var ib = 0
+        val lenA = a.length
+        val lenB = b.length
+        while (ia < lenA && ib < lenB) {
+            val ca = a[ia]
+            val cb = b[ib]
+            if (ca.isDigit() && cb.isDigit()) {
+                val startA = ia
+                while (ia < lenA && a[ia].isDigit()) ia++
+                val startB = ib
+                while (ib < lenB && b[ib].isDigit()) ib++
+
+                var nzA = startA
+                while (nzA < ia - 1 && a[nzA] == '0') nzA++
+                var nzB = startB
+                while (nzB < ib - 1 && b[nzB] == '0') nzB++
+
+                val sigLenA = ia - nzA
+                val sigLenB = ib - nzB
+                if (sigLenA != sigLenB) return sigLenA.compareTo(sigLenB)
+
+                for (k in 0 until sigLenA) {
+                    val diff = a[nzA + k].compareTo(b[nzB + k])
+                    if (diff != 0) return diff
+                }
+                val rawLenDiff = (ia - startA).compareTo(ib - startB)
+                if (rawLenDiff != 0) return rawLenDiff
+            } else {
+                val diff = ca.lowercaseChar().compareTo(cb.lowercaseChar())
+                if (diff != 0) return diff
+                ia++
+                ib++
+            }
+        }
+        return (lenA - ia).compareTo(lenB - ib)
     }
 
     fun formatFileSize(bytes: Long): String {

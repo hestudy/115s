@@ -2,9 +2,11 @@ package com.pan115.player.data.local
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -21,7 +23,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
-private val Context.pan115DataStore: DataStore<Preferences> by preferencesDataStore(name = "pan115_session")
+private val Context.pan115DataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "pan115_session",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 class SessionStore(private val context: Context) {
 
@@ -64,20 +69,20 @@ class SessionStore(private val context: Context) {
         )
     }
 
-    val settingsFlow: Flow<UserSettings> = context.pan115DataStore.data.map { prefs ->
-        UserSettings(
-            filterNonVideoFiles = prefs[Keys.FILTER_NON_VIDEO] ?: true,
-            minVideoSizeMb = prefs[Keys.MIN_VIDEO_SIZE_MB] ?: 50,
-            useFolderImageAsCover = prefs[Keys.USE_FOLDER_IMAGE_COVER] ?: false,
-            autoExtractCovers = prefs[Keys.AUTO_EXTRACT_COVERS] ?: true,
-            preferOriginalQuality = prefs[Keys.PREFER_ORIGINAL] ?: true,
-            longPressBoostSpeed = prefs[Keys.LONG_PRESS_BOOST_SPEED] ?: 2.0f,
-            gridColumns = prefs[Keys.GRID_COLUMNS] ?: 2,
-            sortOrder = FileSortOrder.entries.firstOrNull { it.apiValue == prefs[Keys.SORT_ORDER] }
-                ?: FileSortOrder.USER_PTIME,
-            sortAscending = prefs[Keys.SORT_ASC] ?: false
-        )
-    }
+    private fun readSettings(prefs: Preferences): UserSettings = UserSettings(
+        filterNonVideoFiles = prefs[Keys.FILTER_NON_VIDEO] ?: true,
+        minVideoSizeMb = prefs[Keys.MIN_VIDEO_SIZE_MB] ?: 50,
+        useFolderImageAsCover = prefs[Keys.USE_FOLDER_IMAGE_COVER] ?: false,
+        autoExtractCovers = prefs[Keys.AUTO_EXTRACT_COVERS] ?: true,
+        preferOriginalQuality = prefs[Keys.PREFER_ORIGINAL] ?: true,
+        longPressBoostSpeed = prefs[Keys.LONG_PRESS_BOOST_SPEED] ?: 2.0f,
+        gridColumns = prefs[Keys.GRID_COLUMNS] ?: 2,
+        sortOrder = FileSortOrder.entries.firstOrNull { it.apiValue == prefs[Keys.SORT_ORDER] }
+            ?: FileSortOrder.USER_PTIME,
+        sortAscending = prefs[Keys.SORT_ASC] ?: false
+    )
+
+    val settingsFlow: Flow<UserSettings> = context.pan115DataStore.data.map(::readSettings)
 
     suspend fun hydrate(): Pan115Credential {
         val loaded = credentialFlow.first()
@@ -116,8 +121,8 @@ class SessionStore(private val context: Context) {
     }
 
     suspend fun updateSettings(transform: (UserSettings) -> UserSettings) {
-        val updated = transform(settingsFlow.first())
         context.pan115DataStore.edit { prefs ->
+            val updated = transform(readSettings(prefs))
             prefs[Keys.FILTER_NON_VIDEO] = updated.filterNonVideoFiles
             prefs[Keys.MIN_VIDEO_SIZE_MB] = updated.minVideoSizeMb
             prefs[Keys.USE_FOLDER_IMAGE_COVER] = updated.useFolderImageAsCover

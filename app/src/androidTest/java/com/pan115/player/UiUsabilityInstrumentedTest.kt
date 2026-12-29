@@ -20,6 +20,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -28,6 +29,8 @@ import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.test.espresso.Espresso
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.pan115.player.data.local.PlaybackHistoryEntity
@@ -41,7 +44,9 @@ import com.pan115.player.ui.browser.BreadcrumbEntry
 import com.pan115.player.ui.browser.BrowserItemFilter
 import com.pan115.player.ui.browser.BrowserScreenContent
 import com.pan115.player.ui.browser.BrowserUiState
+import com.pan115.player.ui.browser.CardPreviewState
 import com.pan115.player.ui.player.GestureHudFeedback
+import com.pan115.player.ui.player.MediaTrackOption
 import com.pan115.player.ui.player.PlayerAspectMode
 import com.pan115.player.ui.player.PlayerHudOverlay
 import com.pan115.player.ui.player.PreviewMode
@@ -51,6 +56,7 @@ import com.pan115.player.ui.update.UpdateDialogState
 import com.pan115.player.ui.update.UpdateUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -612,5 +618,359 @@ class UiUsabilityInstrumentedTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("自动提取可视区视频封面").assertIsDisplayed()
         saveDeviceScreenshot("12_accept_settings_autocover", captureDialog = true)
+    }
+
+    @Test
+    fun playerProbe_tracksEndedBannerEpisodesAndPipControls() {
+        var showTrackMenu by mutableStateOf(false)
+        var subtitlesDisabled by mutableStateOf(false)
+        var isEnded by mutableStateOf(false)
+        var replayClicked = 0
+        var nextClicked = 0
+        var pipClicked = 0
+
+        val audioTracks = listOf(
+            MediaTrackOption(0, 0, "日语", "EAC3 · 5.1 声道", isSelected = true),
+            MediaTrackOption(1, 0, "英语", "DTS · 5.1 声道", isSelected = false)
+        )
+        val subtitleTracks = listOf(
+            MediaTrackOption(2, 0, "简体中文", "SUBRIP", isSelected = true),
+            MediaTrackOption(3, 0, "English", "ASS", isSelected = false)
+        )
+        val streams = listOf(
+            VideoStreamSource("orig", "原画直链", 2160, 0L, "https://example.com/orig.mkv", false, true)
+        )
+
+        composeRule.setContent {
+            Pan115Theme {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xFF050811))
+                ) {
+                    PlayerHudOverlay(
+                        title = "Episode.01.2160p.REMUX.mkv",
+                        mediaSubtitle = "原画直链 · 18.20 GB",
+                        activeStreamLabel = "原画直链",
+                        isOriginalStream = true,
+                        streams = streams,
+                        activeStreamId = "orig",
+                        previewMode = PreviewMode.NONE,
+                        isPreviewReady = false,
+                        fallbackPreviewBitmap = null,
+                        showControls = true,
+                        isScreenLocked = false,
+                        showLockOrb = false,
+                        isPlaying = !isEnded,
+                        isPlaybackEnded = isEnded,
+                        isBuffering = false,
+                        isLoadingStream = false,
+                        displayError = null,
+                        currentPosMs = 1_200_000L,
+                        durationMs = 2_400_000L,
+                        bufferedPosMs = 1_800_000L,
+                        aspectMode = PlayerAspectMode.FIT,
+                        playbackSpeed = 1.0f,
+                        longPressBoostSpeed = 2.0f,
+                        isLongPressBoosting = false,
+                        activeBoostSpeed = 2.0f,
+                        isLandscape = false,
+                        isScrubbing = false,
+                        scrubTargetMs = 1_200_000L,
+                        scrubOriginMs = 1_200_000L,
+                        gestureFeedback = null,
+                        coverToastMessage = null,
+                        resumePromptMs = null,
+                        showSpeedMenu = false,
+                        showQualityMenu = false,
+                        showTrackMenu = showTrackMenu,
+                        audioTracks = audioTracks,
+                        subtitleTracks = subtitleTracks,
+                        subtitlesDisabled = subtitlesDisabled,
+                        canEnterPip = true,
+                        hasPreviousEpisode = true,
+                        hasNextEpisode = true,
+                        onBack = {},
+                        onEnterPip = { pipClicked++ },
+                        onPreviousEpisode = {},
+                        onNextEpisode = { nextClicked++ },
+                        onToggleLock = {},
+                        onCaptureCover = {},
+                        onCycleAspectMode = {},
+                        onToggleOrientation = {},
+                        onTogglePlayPause = { replayClicked++ },
+                        onSeekByMs = {},
+                        onScrubChange = {},
+                        onScrubFinished = {},
+                        onRestartFromBeginning = {},
+                        onOpenSpeedMenu = {},
+                        onDismissSpeedMenu = {},
+                        onSelectPlaybackSpeed = {},
+                        onSelectLongPressBoostSpeed = {},
+                        onOpenQualityMenu = {},
+                        onDismissQualityMenu = {},
+                        onOpenTrackMenu = { showTrackMenu = true },
+                        onDismissTrackMenu = { showTrackMenu = false },
+                        onSelectAudioTrack = { showTrackMenu = false },
+                        onSelectSubtitleTrack = { opt ->
+                            subtitlesDisabled = (opt == null)
+                            showTrackMenu = false
+                        },
+                        onSelectStream = {},
+                        onRetryLoad = {},
+                        onAttachPreviewTexture = {},
+                        onDetachPreviewTexture = {}
+                    )
+                }
+            }
+        }
+
+        // 1. Verify PiP, Prev/Next Episode, and Track Selector controls are visible
+        composeRule.onNodeWithTag("btn_enter_pip").assertIsDisplayed().performClick()
+        assertEquals(1, pipClicked)
+        composeRule.onNodeWithTag("btn_prev_episode").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_next_episode").assertIsDisplayed()
+
+        // 2. Open Track Picker Overlay and disable subtitles
+        composeRule.onNodeWithTag("btn_track_selector").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("track_picker_overlay").assertIsDisplayed()
+        composeRule.onNodeWithText("音轨与字幕").assertIsDisplayed()
+        composeRule.onNodeWithText("关闭字幕").performClick()
+        composeRule.waitForIdle()
+        assertTrue(subtitlesDisabled)
+
+        // 3. Playback ended banner offers both Replay and Next Episode
+        isEnded = true
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("playback_ended_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_replay_ended").performClick()
+        composeRule.onNodeWithTag("btn_ended_next_episode").performClick()
+        assertEquals(1, replayClicked)
+        assertEquals(1, nextClicked)
+    }
+
+    @Test
+    fun browserLongPressCard_playsInlinePreviewFramesAndStopsCleanly() {
+        val frame1 = createPosterFile("prev_f1.jpg", 0xFF1E3A8A.toInt(), 0xFF0A0F1A.toInt(), 0xFF38BDF8.toInt())
+        val frame2 = createPosterFile("prev_f2.jpg", 0xFF7C2D12.toInt(), 0xFF0A0F1A.toInt(), 0xFFF59E0B.toInt())
+        val frame3 = createPosterFile("prev_f3.jpg", 0xFF065F46.toInt(), 0xFF0A0F1A.toInt(), 0xFF34D399.toInt())
+        val video = CloudItem(
+            id = "vid_preview",
+            parentId = "0",
+            name = "Interstellar.2014.2160p.IMAX.REMUX.mkv",
+            isDirectory = false,
+            sizeBytes = 58_000_000_000L,
+            pickCode = "pc_prev",
+            sha1 = "sha_prev",
+            thumbUrl = "",
+            localCoverPath = frame1,
+            durationSeconds = 10140L,
+            videoDefinition = 5,
+            isVideo = true
+        )
+
+        var state by mutableStateOf(
+            BrowserUiState(
+                breadcrumbs = listOf(BreadcrumbEntry("0", "全部文件")),
+                rawItems = listOf(video),
+                displayItems = listOf(video),
+                settings = UserSettings(gridColumns = 2)
+            )
+        )
+
+        composeRule.setContent {
+            Pan115Theme {
+                BrowserScreenContent(
+                    state = state,
+                    credential = Pan115Credential(uid = "10086", userName = "CinemaVIP", isVip = true),
+                    recentHistory = emptyList(),
+                    onNavigateUp = {},
+                    onNavigateBreadcrumb = {},
+                    onOpenFolder = {},
+                    onPlayVideo = {},
+                    onPlayHistory = {},
+                    onStartCardPreview = { itemId, v ->
+                        state = state.copy(
+                            cardPreview = CardPreviewState(
+                                itemId = itemId,
+                                video = v,
+                                isLoading = false,
+                                framePaths = listOf(frame1, frame2, frame3)
+                            )
+                        )
+                    },
+                    onStopCardPreview = { state = state.copy(cardPreview = null) },
+                    onRemoveHistory = {},
+                    onRefresh = {},
+                    onLoadMore = {},
+                    onSearchQueryChange = {},
+                    onItemFilterChange = {},
+                    onPrefetchCovers = {},
+                    onCycleViewMode = {},
+                    onSetViewMode = {},
+                    onToggleFilterNonVideo = {},
+                    onSelectMinSizeMb = {},
+                    onToggleAutoExtractCovers = {},
+                    onTogglePreferOriginal = {},
+                    onSelectLongPressSpeed = {},
+                    onSelectSort = { _, _ -> },
+                    onToggleSortDirection = {},
+                    onCheckForUpdate = {},
+                    onClearCoverCache = {},
+                    onRefreshCacheStats = {},
+                    onConsumeToast = {},
+                    onDismissRiskControl = {},
+                    onRetryRiskControl = {},
+                    onLogout = {}
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.mainClock.autoAdvance = false
+        composeRule.onNodeWithTag("video_card_vid_preview").performTouchInput { longClick() }
+        composeRule.mainClock.advanceTimeBy(100L)
+        composeRule.waitForIdle()
+        assertNotNull(state.cardPreview)
+        composeRule.onNodeWithTag("card_video_preview_layer", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("预览 1/3", useUnmergedTree = true).assertIsDisplayed()
+
+        // Advance past one frame interval (780ms) and verify storyboard advances to frame 2/3
+        composeRule.mainClock.advanceTimeBy(850L)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("预览 2/3", useUnmergedTree = true).assertIsDisplayed()
+
+        // Tapping stop button dismisses preview immediately
+        composeRule.onNodeWithTag("btn_stop_card_preview").assertIsDisplayed().performClick()
+        composeRule.mainClock.advanceTimeBy(200L)
+        composeRule.waitForIdle()
+        assertEquals(null, state.cardPreview)
+        composeRule.mainClock.autoAdvance = true
+    }
+
+    @Test
+    fun browserBackHierarchy_stopsPreviewClosesSearchClearsFilterNavigatesUpAndArmsRootExit() {
+        val frame1 = createPosterFile("back_f1.jpg", 0xFF1E3A8A.toInt(), 0xFF0A0F1A.toInt(), 0xFF38BDF8.toInt())
+        val video = CloudItem(
+            id = "vid_back",
+            parentId = "sub_1",
+            name = "Back.Test.Movie.2160p.mkv",
+            isDirectory = false,
+            sizeBytes = 24_000_000_000L,
+            pickCode = "pc_back",
+            sha1 = "sha_back",
+            thumbUrl = "",
+            localCoverPath = frame1,
+            durationSeconds = 5400L,
+            videoDefinition = 5,
+            isVideo = true
+        )
+
+        var state by mutableStateOf(
+            BrowserUiState(
+                breadcrumbs = listOf(
+                    BreadcrumbEntry("0", "全部文件"),
+                    BreadcrumbEntry("sub_1", "科幻电影")
+                ),
+                rawItems = listOf(video),
+                displayItems = listOf(video),
+                searchQuery = "Back",
+                isRemoteSearchActive = true,
+                itemFilter = BrowserItemFilter.VIDEOS,
+                cardPreview = CardPreviewState(
+                    itemId = video.id,
+                    video = video,
+                    isLoading = false,
+                    framePaths = listOf(frame1)
+                ),
+                settings = UserSettings(gridColumns = 1)
+            )
+        )
+
+        composeRule.setContent {
+            Pan115Theme {
+                BrowserScreenContent(
+                    state = state,
+                    credential = Pan115Credential(uid = "10086", userName = "CinemaVIP", isVip = true),
+                    recentHistory = emptyList(),
+                    onNavigateUp = {
+                        if (state.breadcrumbs.size > 1) {
+                            state = state.copy(breadcrumbs = state.breadcrumbs.dropLast(1))
+                        }
+                    },
+                    onNavigateBreadcrumb = {},
+                    onOpenFolder = {},
+                    onPlayVideo = {},
+                    onPlayHistory = {},
+                    onStartCardPreview = { id, v ->
+                        state = state.copy(cardPreview = CardPreviewState(id, v, isLoading = false, framePaths = listOf(frame1)))
+                    },
+                    onStopCardPreview = { state = state.copy(cardPreview = null) },
+                    onRemoveHistory = {},
+                    onRefresh = {},
+                    onLoadMore = {},
+                    onSearchQueryChange = { q -> state = state.copy(searchQuery = q, isRemoteSearchActive = q.isNotBlank()) },
+                    onItemFilterChange = { f -> state = state.copy(itemFilter = f) },
+                    onPrefetchCovers = {},
+                    onCycleViewMode = {},
+                    onSetViewMode = {},
+                    onToggleFilterNonVideo = {},
+                    onSelectMinSizeMb = {},
+                    onToggleAutoExtractCovers = {},
+                    onTogglePreferOriginal = {},
+                    onSelectLongPressSpeed = {},
+                    onSelectSort = { _, _ -> },
+                    onToggleSortDirection = {},
+                    onCheckForUpdate = {},
+                    onClearCoverCache = {},
+                    onRefreshCacheStats = {},
+                    onConsumeToast = {},
+                    onDismissRiskControl = {},
+                    onRetryRiskControl = {},
+                    onLogout = {}
+                )
+            }
+        }
+
+        composeRule.mainClock.autoAdvance = false
+        composeRule.mainClock.advanceTimeBy(100L)
+        composeRule.waitForIdle()
+        assertNotNull(state.cardPreview)
+
+        // Back 1: stops active card preview first
+        Espresso.pressBack()
+        composeRule.mainClock.advanceTimeBy(100L)
+        composeRule.waitForIdle()
+        assertEquals(null, state.cardPreview)
+        assertTrue(state.isRemoteSearchActive)
+
+        // Back 2: clears active search
+        Espresso.pressBack()
+        composeRule.mainClock.advanceTimeBy(100L)
+        composeRule.waitForIdle()
+        assertEquals("", state.searchQuery)
+        assertFalse(state.isRemoteSearchActive)
+        assertEquals(BrowserItemFilter.VIDEOS, state.itemFilter)
+
+        // Back 3: resets VIDEOS filter back to ALL
+        Espresso.pressBack()
+        composeRule.mainClock.advanceTimeBy(100L)
+        composeRule.waitForIdle()
+        assertEquals(BrowserItemFilter.ALL, state.itemFilter)
+        assertFalse(state.isAtRoot)
+
+        // Back 4: navigates up from subfolder to root
+        Espresso.pressBack()
+        composeRule.mainClock.advanceTimeBy(100L)
+        composeRule.waitForIdle()
+        assertTrue(state.isAtRoot)
+
+        // Back 5: at root arms double-back toast instead of exiting immediately
+        Espresso.pressBack()
+        composeRule.mainClock.advanceTimeBy(100L)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("再按一次返回退出应用").assertIsDisplayed()
+        composeRule.mainClock.autoAdvance = true
     }
 }

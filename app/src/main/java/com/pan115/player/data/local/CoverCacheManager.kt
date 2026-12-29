@@ -18,6 +18,7 @@ class CoverCacheManager(
     private val okHttpClient: OkHttpClient
 ) {
     private val coverDir: File = File(context.filesDir, "video_covers").apply { mkdirs() }
+    private val previewDir: File = File(context.filesDir, "preview_frames").apply { mkdirs() }
 
     fun getCachedCoverFile(cacheKey: String): File? {
         val safeKey = sanitizeKey(cacheKey)
@@ -43,10 +44,9 @@ class CoverCacheManager(
                 if (!resp.isSuccessful) return@withContext null
                 val bytes = resp.body?.bytes() ?: return@withContext null
                 if (bytes.size < 100) return@withContext null
-                val tmp = File(coverDir, "$safeKey.tmp")
+                val tmp = File(coverDir, "$safeKey.${System.nanoTime()}.tmp")
                 tmp.writeBytes(bytes)
-                tmp.renameTo(target)
-                target
+                commitTempFile(tmp, target)
             }
         } catch (_: Exception) {
             null
@@ -57,14 +57,65 @@ class CoverCacheManager(
         val safeKey = sanitizeKey(cacheKey)
         if (safeKey.isBlank()) return@withContext null
         val target = File(coverDir, "$safeKey.jpg")
-        val tmp = File(coverDir, "$safeKey.tmp")
+        val tmp = File(coverDir, "$safeKey.${System.nanoTime()}.tmp")
         try {
             FileOutputStream(tmp).use { fos ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 86, fos)
+                fos.fd.sync()
             }
             if (tmp.length() > 100L) {
-                tmp.renameTo(target)
-                target
+                commitTempFile(tmp, target)
+            } else {
+                tmp.delete()
+                null
+            }
+        } catch (_: Exception) {
+            tmp.delete()
+            null
+        }
+    }
+
+    private fun commitTempFile(tmp: File, target: File): File? {
+        if (target.exists() && !tmp.renameTo(target)) {
+            target.delete()
+        }
+        if (tmp.exists() && !tmp.renameTo(target)) {
+            return try {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+                if (target.exists() && target.length() > 100L) target else null
+            } catch (_: Exception) {
+                tmp.delete()
+                null
+            }
+        }
+        return if (target.exists() && target.length() > 100L) target else null
+    }
+
+    fun getCachedPreviewFrames(cacheKey: String): List<File> {
+        val safeKey = sanitizeKey(cacheKey)
+        if (safeKey.isBlank()) return emptyList()
+        val dir = File(previewDir, safeKey)
+        if (!dir.exists() || !dir.isDirectory) return emptyList()
+        return dir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".jpg") && it.length() > 100L }
+            ?.sortedBy { it.name }
+            .orEmpty()
+    }
+
+    suspend fun savePreviewFrame(cacheKey: String, index: Int, bitmap: Bitmap): File? = withContext(Dispatchers.IO) {
+        val safeKey = sanitizeKey(cacheKey)
+        if (safeKey.isBlank()) return@withContext null
+        val dir = File(previewDir, safeKey).apply { mkdirs() }
+        val target = File(dir, "frame_%02d.jpg".format(index.coerceAtLeast(0)))
+        val tmp = File(dir, "frame_%02d.%d.tmp".format(index.coerceAtLeast(0), System.nanoTime()))
+        try {
+            FileOutputStream(tmp).use { fos ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 80, fos)
+                fos.fd.sync()
+            }
+            if (tmp.length() > 100L) {
+                commitTempFile(tmp, target)
             } else {
                 tmp.delete()
                 null
@@ -76,13 +127,17 @@ class CoverCacheManager(
     }
 
     fun getCacheStats(): Pair<Int, Long> {
-        val files = coverDir.listFiles()?.filter { it.isFile && it.name.endsWith(".jpg") }.orEmpty()
-        val totalBytes = files.sumOf { it.length() }
-        return files.size to totalBytes
+        val coverFiles = coverDir.listFiles()?.filter { it.isFile && it.name.endsWith(".jpg") }.orEmpty()
+        val previewBytes = previewDir.walkTopDown()
+            .filter { it.isFile && it.name.endsWith(".jpg") }
+            .sumOf { it.length() }
+        val totalBytes = coverFiles.sumOf { it.length() } + previewBytes
+        return coverFiles.size to totalBytes
     }
 
     fun clearCache() {
         coverDir.listFiles()?.forEach { it.delete() }
+        previewDir.listFiles()?.forEach { it.deleteRecursively() }
     }
 
     private fun sanitizeKey(key: String): String =

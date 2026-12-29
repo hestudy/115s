@@ -260,12 +260,12 @@ class AppUpdateService(
     }
 
     private fun fetchExpectedSha256(url: String): String? {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", UPDATE_USER_AGENT)
-            .get()
-            .build()
         return try {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", UPDATE_USER_AGENT)
+                .get()
+                .build()
             okHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) null
                 else AppVersionComparator.extractSha256(resp.body?.string())
