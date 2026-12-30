@@ -12,6 +12,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -74,6 +75,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -124,13 +126,22 @@ import java.io.FileOutputStream
 fun LoginScreen(
     viewModel: LoginViewModel,
     updateState: UpdateUiState = UpdateUiState(),
+    initialNotice: String? = null,
+    onConsumeNotice: () -> Unit = {},
     onOpenUpdateDialog: () -> Unit = {},
     onLoginSuccess: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var toastMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(initialNotice) {
+        if (!initialNotice.isNullOrBlank()) {
+            toastMessage = initialNotice
+            onConsumeNotice()
+        }
+    }
 
     LaunchedEffect(state.isLoggedIn) {
         if (state.isLoggedIn) {
@@ -239,9 +250,6 @@ fun LoginScreen(
                 selectedIndex = selectedTab,
                 onSelect = { idx ->
                     selectedTab = idx
-                    if (idx == 0 && (state.qrPhase == QrUiPhase.EXPIRED || state.qrPhase == QrUiPhase.ERROR)) {
-                        viewModel.startNewQrSession()
-                    }
                 },
                 modifier = Modifier.padding(horizontal = 20.dp)
             )
@@ -537,16 +545,18 @@ private fun QrLoginContent(
         ) {
             LiquidGlassPill(
                 label = "保存二维码",
-                selected = state.qrBitmap != null && state.qrPhase == QrUiPhase.WAITING_SCAN,
-                enabled = state.qrBitmap != null && state.qrPhase == QrUiPhase.WAITING_SCAN,
+                selected = state.qrBitmap != null &&
+                    (state.qrPhase == QrUiPhase.WAITING_SCAN || state.qrPhase == QrUiPhase.SCANNED_CONFIRM),
+                enabled = state.qrBitmap != null &&
+                    (state.qrPhase == QrUiPhase.WAITING_SCAN || state.qrPhase == QrUiPhase.SCANNED_CONFIRM),
                 icon = Icons.Default.Download,
                 minHeight = 42.dp,
                 onClick = {
                     val bmp = state.qrBitmap ?: return@LiquidGlassPill
                     scope.launch {
                         val message = when (saveOrShareQrBitmap(context, bmp)) {
-                            QrSaveResult.SAVED -> "已保存至相册，可打开 115 扫一扫选图"
-                            QrSaveResult.SHARED -> "已调起分享，可保存或发送扫码"
+                            QrSaveResult.SAVED -> "已保存至相册，去 115 扫码确认后切回即可自动登录"
+                            QrSaveResult.SHARED -> "已调起分享，扫码确认后切回即可自动登录"
                             QrSaveResult.FAILED -> "保存或分享二维码失败，请重试"
                         }
                         onToast(message)
@@ -606,21 +616,58 @@ private fun QrLoginContent(
 @Composable
 private fun WebViewLoginContent(
     errorMessage: String?,
-    onCookiesCaptured: (rawCookies: String, userAgent: String) -> Unit
+    onCookiesCaptured: (rawCookies: String, userAgent: String, isAutoCapture: Boolean) -> Unit
 ) {
-    var capturedUa by remember { mutableStateOf(Pan115Constants.DEFAULT_USER_AGENT) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var capturedUa by remember { mutableStateOf(Pan115Constants.WEBVIEW_USER_AGENT) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var canGoBack by remember { mutableStateOf(false) }
     var loadProgress by remember { mutableIntStateOf(0) }
     var isPageCommitted by remember { mutableStateOf(false) }
     var webLoadError by remember { mutableStateOf<String?>(null) }
 
+    fun tryAutoImportCookies() {
+        val cookies = collectWebView115Cookies()
+        if (cookies.contains("UID=") && cookies.contains("CID=") && cookies.contains("SEID=")) {
+            runCatching { CookieManager.getInstance().flush() }
+            onCookiesCaptured(cookies, capturedUa, true)
+        }
+    }
+
     BackHandler(enabled = canGoBack) {
         webViewRef?.goBack()
     }
 
+    // Periodically inspect WebView cookies so XHR/SPA QR logins on 115.com are captured immediately
+    // even before a full navigation completes.
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000L)
+            tryAutoImportCookies()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    webViewRef?.onResume()
+                    webViewRef?.resumeTimers()
+                    tryAutoImportCookies()
+                }
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    runCatching { CookieManager.getInstance().flush() }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            runCatching { CookieManager.getInstance().flush() }
             webViewRef?.let { wv ->
                 wv.stopLoading()
                 wv.destroy()
@@ -681,8 +728,9 @@ private fun WebViewLoginContent(
                     selected = true,
                     minHeight = 36.dp,
                     onClick = {
-                        val cookies = CookieManager.getInstance().getCookie("https://115.com").orEmpty()
-                        onCookiesCaptured(cookies, capturedUa)
+                        runCatching { CookieManager.getInstance().flush() }
+                        val cookies = collectWebView115Cookies()
+                        onCookiesCaptured(cookies, capturedUa, false)
                     },
                     modifier = Modifier.testTag("btn_import_webview_cookies")
                 )
@@ -710,7 +758,13 @@ private fun WebViewLoginContent(
                             setBackgroundColor(AndroidColor.parseColor("#0B1322"))
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
-                            settings.userAgentString = Pan115Constants.DEFAULT_USER_AGENT
+                            settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
+                            settings.setSupportZoom(true)
+                            settings.builtInZoomControls = true
+                            settings.displayZoomControls = false
+                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                            settings.userAgentString = Pan115Constants.WEBVIEW_USER_AGENT
                             capturedUa = settings.userAgentString
                             CookieManager.getInstance().setAcceptCookie(true)
                             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
@@ -723,20 +777,37 @@ private fun WebViewLoginContent(
                                 }
                             }
                             webViewClient = object : WebViewClient() {
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                    super.onPageStarted(view, url, favicon)
+                                    tryAutoImportCookies()
+                                }
+
                                 override fun onPageCommitVisible(view: WebView?, url: String?) {
                                     super.onPageCommitVisible(view, url)
                                     isPageCommitted = true
                                     webLoadError = null
                                 }
 
+                                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                    super.doUpdateVisitedHistory(view, url, isReload)
+                                    canGoBack = view?.canGoBack() == true
+                                    tryAutoImportCookies()
+                                }
+
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
                                     isPageCommitted = true
                                     canGoBack = view?.canGoBack() == true
-                                    val cookies = CookieManager.getInstance().getCookie("https://115.com").orEmpty()
-                                    if (cookies.contains("UID=") && cookies.contains("CID=") && cookies.contains("SEID=")) {
-                                        onCookiesCaptured(cookies, capturedUa)
+                                    // 115.com's desktop page locks viewport to initial-scale=1.0, user-scalable=no,
+                                    // which clips the login entry off-screen on phones; relax viewport so the full
+                                    // page fits cleanly and supports pinch-zoom.
+                                    if (url != null && url.contains("115.com")) {
+                                        view?.evaluateJavascript(
+                                            "(function(){var m=document.querySelector('meta[name=viewport]');if(m){m.setAttribute('content','width=1180,user-scalable=yes');}})();",
+                                            null
+                                        )
                                     }
+                                    tryAutoImportCookies()
                                 }
 
                                 override fun onReceivedError(
@@ -833,6 +904,26 @@ private fun WebViewLoginContent(
 
 private enum class QrSaveResult {
     SAVED, SHARED, FAILED
+}
+
+private fun collectWebView115Cookies(): String {
+    val cm = CookieManager.getInstance()
+    val merged = linkedMapOf<String, String>()
+    val urls = listOf("https://115.com", "https://passportapi.115.com", "https://webapi.115.com")
+    for (url in urls) {
+        val raw = runCatching { cm.getCookie(url) }.getOrNull().orEmpty()
+        raw.split(";").forEach { part ->
+            val idx = part.indexOf('=')
+            if (idx > 0) {
+                val key = part.substring(0, idx).trim()
+                val value = part.substring(idx + 1).trim()
+                if (key.isNotEmpty() && value.isNotEmpty()) {
+                    merged[key] = value
+                }
+            }
+        }
+    }
+    return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
 }
 
 /**

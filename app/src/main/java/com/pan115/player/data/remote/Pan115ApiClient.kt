@@ -15,6 +15,7 @@ import com.pan115.player.data.model.UserProfile
 import com.pan115.player.data.model.VideoPlayInfo
 import com.pan115.player.data.model.VideoStreamSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -29,19 +30,26 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.IOException
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class Pan115Endpoints(
     val qrTokenUrl: String = "https://qrcodeapi.115.com/api/1.0/web/1.0/token",
     val qrStatusUrl: String = "https://qrcodeapi.115.com/get/status/",
+    val qrScanUrl: String = "https://qrcodeapi.115.com/api/2.0/prompt.php",
+    val qrConfirmUrl: String = "https://qrcodeapi.115.com/api/2.0/slogin.php",
     val qrLoginTemplate: String = "https://passportapi.115.com/app/1.0/%s/1.0/login/qrcode",
     val statusCheckUrl: String = "https://my.115.com/?ct=guide&ac=status",
     val userInfoUrl: String = "https://my.115.com/?ct=ajax&ac=nav",
@@ -79,7 +87,7 @@ class Pan115ApiClient(
             .header("User-Agent", currentUserAgent())
             .get()
             .build()
-        val root = executeJson(req)
+        val root = executeJsonCancellable(req)
         checkQrError(root)
         val data = root["data"]?.asObjectOrNull()
             ?: throw Pan115Exception.ApiError(-1, "二维码响应缺少 data")
@@ -93,7 +101,9 @@ class Pan115ApiClient(
 
     /**
      * Long-polling call to 115 QR status endpoint. Does NOT go through the general rate limiter
-     * because 115 holds the HTTP connection open until scan/timeout.
+     * because 115 holds the HTTP connection open until scan/timeout. Uses cancellable OkHttp
+     * execution so coroutine cancellation aborts the underlying socket immediately instead of
+     * leaving orphaned long-polls that could swallow a status=2 confirmation.
      */
     suspend fun pollQrStatus(session: QrCodeSession): QrCodeStatus = withContext(Dispatchers.IO) {
         val url = endpoints.qrStatusUrl.toHttpUrl().newBuilder()
@@ -107,17 +117,23 @@ class Pan115ApiClient(
             .header("User-Agent", currentUserAgent())
             .get()
             .build()
-        val root = executeJson(req)
+        val root = executeJsonCancellable(req)
         val state = root.int("state", 1)
         val code = root.int("code", 0)
         // Code 40199002 means QR expired
-        if (code == 40199002) {
+        if (code == Pan115Constants.QR_EXPIRED_CODE) {
             return@withContext QrCodeStatus(status = -1, msg = "二维码已过期")
         }
-        if (state == 0 && code != 0) {
-            throw Pan115Exception.ApiError(code, root.str("message").ifBlank { "二维码状态查询失败($code)" })
+        val data = root["data"]?.asObjectOrNull()
+        if (state == 0) {
+            if (code != 0) {
+                throw Pan115Exception.ApiError(code, root.str("message").ifBlank { "二维码状态查询失败($code)" })
+            }
+            if (data == null || data["status"] == null) {
+                return@withContext QrCodeStatus(status = -1, msg = "二维码已过期")
+            }
         }
-        val data = root["data"]?.asObjectOrNull() ?: return@withContext QrCodeStatus(status = 0)
+        if (data == null) return@withContext QrCodeStatus(status = 0)
         QrCodeStatus(
             status = data.int("status", 0),
             msg = data.str("msg"),
@@ -136,7 +152,7 @@ class Pan115ApiClient(
             .header("User-Agent", currentUserAgent())
             .post(body)
             .build()
-        val root = executeJson(req)
+        val root = executeJsonCancellable(req)
         checkQrError(root)
         val data = root["data"]?.asObjectOrNull()
             ?: throw Pan115Exception.ApiError(-1, "登录响应缺少 data")
@@ -168,25 +184,99 @@ class Pan115ApiClient(
                 .addQueryParameter("_", System.currentTimeMillis().toString())
                 .build()
             val req = authedRequestBuilder(url.toString(), cred).get().build()
-            val root = executeJson(req)
-            root.bool("state")
+            try {
+                val root = executeJsonCancellable(req)
+                root.bool("state")
+            } catch (_: Pan115Exception.AuthExpired) {
+                false
+            } catch (_: Pan115Exception.ApiError) {
+                // 115 returns an HTML redirect page instead of JSON on /?ct=guide&ac=status when logged out
+                false
+            }
         }
+    }
+
+    /**
+     * Silently renews an active 115 session by self-scanning and confirming a fresh QR token
+     * with the existing valid cookies, then exchanging it for new credentials on the same
+     * terminal slot without kicking out other devices.
+     */
+    suspend fun selfRenewCredential(currentCred: Pan115Credential): Pan115Credential = withContext(Dispatchers.IO) {
+        if (!currentCred.isValid()) throw Pan115Exception.AuthExpired()
+
+        val qrSession = rateLimiter.withPermit { startQrLogin() }
+
+        rateLimiter.withPermit {
+            val scanUrl = endpoints.qrScanUrl.toHttpUrl().newBuilder()
+                .addQueryParameter("uid", qrSession.uid)
+                .build()
+            val scanReq = authedRequestBuilder(scanUrl.toString(), currentCred).get().build()
+            val scanRoot = executeJsonCancellable(scanReq)
+            checkBasicError(scanRoot)
+        }
+
+        rateLimiter.withPermit {
+            val confirmUrl = endpoints.qrConfirmUrl.toHttpUrl().newBuilder()
+                .addQueryParameter("key", qrSession.uid)
+                .addQueryParameter("uid", qrSession.uid)
+                .addQueryParameter("client", "0")
+                .build()
+            val confirmReq = authedRequestBuilder(confirmUrl.toString(), currentCred).get().build()
+            val confirmRoot = executeJsonCancellable(confirmReq)
+            checkBasicError(confirmRoot)
+        }
+
+        val targetApp = LoginApp.fromCredential(currentCred.loginApp, currentCred.uid)
+        val fresh = rateLimiter.withPermit { finishQrLogin(qrSession, targetApp) }
+        fresh.copy(
+            userAgent = currentCred.userAgent.ifBlank { fresh.userAgent },
+            userName = fresh.userName.ifBlank { currentCred.userName },
+            isVip = fresh.isVip || currentCred.isVip,
+            avatarUrl = fresh.avatarUrl.ifBlank { currentCred.avatarUrl }
+        )
     }
 
     suspend fun fetchUserProfile(): UserProfile = rateLimiter.withPermit {
         withContext(Dispatchers.IO) {
-            val cred = requireCredential()
-            val req = authedRequestBuilder(endpoints.userInfoUrl, cred).get().build()
-            val root = executeJson(req)
-            checkBasicError(root)
-            val data = root["data"]?.asObjectOrNull() ?: JsonObject(emptyMap())
-            UserProfile(
-                userId = data.str("user_id").ifBlank { cred.uid.substringBefore("_") },
-                userName = data.str("user_name").ifBlank { cred.userName },
-                isVip = data.int("vip") > 0 || cred.isVip,
-                avatarUrl = data.str("face").ifBlank { cred.avatarUrl }
-            )
+            fetchUserProfileForCredentialInternal(requireCredential())
         }
+    }
+
+    /**
+     * Validates a candidate credential (e.g. captured from WebView CookieManager) against 115's
+     * non-destructive user nav endpoint before committing it to session storage.
+     * Throws [Pan115Exception.AuthExpired] when 115 explicitly reports the cookies are not logged in.
+     */
+    suspend fun validateWebViewCredential(cred: Pan115Credential): UserProfile = withContext(Dispatchers.IO) {
+        if (!cred.isValid()) throw Pan115Exception.AuthExpired()
+        val req = authedRequestBuilder(endpoints.userInfoUrl, cred).get().build()
+        val root = executeJsonCancellable(req)
+        if (!root.bool("state")) {
+            val code = extractErrorCode(root)
+            val msg = root.str("error").ifBlank { root.str("msg").ifBlank { root.str("message") } }
+            when (code) {
+                911 -> throw Pan115Exception.RiskControlRequired(errorCode = code, message = msg.ifBlank { "触发 115 安全验证" })
+                else -> throw Pan115Exception.AuthExpired(msg.ifBlank { "网页登录态已失效，请重新登录" })
+            }
+        }
+        parseUserProfile(root, cred)
+    }
+
+    private fun fetchUserProfileForCredentialInternal(cred: Pan115Credential): UserProfile {
+        val req = authedRequestBuilder(endpoints.userInfoUrl, cred).get().build()
+        val root = executeJson(req)
+        checkBasicError(root)
+        return parseUserProfile(root, cred)
+    }
+
+    private fun parseUserProfile(root: JsonObject, cred: Pan115Credential): UserProfile {
+        val data = root["data"]?.asObjectOrNull() ?: JsonObject(emptyMap())
+        return UserProfile(
+            userId = data.str("user_id").ifBlank { cred.uid.substringBefore("_") },
+            userName = data.str("user_name").ifBlank { cred.userName },
+            isVip = data.int("vip") > 0 || cred.isVip,
+            avatarUrl = data.str("face").ifBlank { cred.avatarUrl }
+        )
     }
 
     suspend fun listFiles(
@@ -711,12 +801,45 @@ class Pan115ApiClient(
 
     private fun executeJson(request: Request): JsonObject = executeJsonWithCookies(request).first
 
+    private suspend fun executeJsonCancellable(request: Request): JsonObject =
+        suspendCancellableCoroutine { cont ->
+            val call = okHttpClient.newCall(request)
+            cont.invokeOnCancellation {
+                call.cancel()
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isCancelled) return
+                    cont.resumeWithException(
+                        Pan115Exception.NetworkError("网络请求失败：${e.message}", e)
+                    )
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        val (parsed, _) = parseJsonResponse(response)
+                        if (cont.isActive) {
+                            cont.resume(parsed)
+                        }
+                    } catch (t: Throwable) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(t)
+                        }
+                    }
+                }
+            })
+        }
+
     private fun executeJsonWithCookies(request: Request): Pair<JsonObject, List<String>> {
         val response = try {
             okHttpClient.newCall(request).execute()
         } catch (e: IOException) {
             throw Pan115Exception.NetworkError("网络请求失败：${e.message}", e)
         }
+        return parseJsonResponse(response)
+    }
+
+    private fun parseJsonResponse(response: Response): Pair<JsonObject, List<String>> {
         response.use { resp ->
             val bodyStr = resp.body?.string().orEmpty()
             val setCookies = resp.headers("Set-Cookie")

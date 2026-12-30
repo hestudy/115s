@@ -2201,7 +2201,7 @@ private fun BrowserSettingsSheet(
                         }
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "终端槽位：$slotDisplayName",
+                            text = "终端槽位：$slotDisplayName · 低频保活/自动续签",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )

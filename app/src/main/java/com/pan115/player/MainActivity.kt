@@ -49,8 +49,11 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.pan115.player.data.model.CloudItem
@@ -205,6 +208,7 @@ private fun Pan115Root(
     var browserSessionKey by remember { mutableIntStateOf(0) }
     var playerLaunchSeq by remember { mutableLongStateOf(1L) }
     var showUpdateDialogOnLogin by remember { mutableStateOf(false) }
+    var loginAuthNotice by remember { mutableStateOf<String?>(null) }
     val browserGridState = remember(browserSessionKey) { LazyGridState() }
     val isInPlayerRoute = route is AppRoute.Player
 
@@ -240,9 +244,13 @@ private fun Pan115Root(
     }
 
     val navigateToLoginAfterAuthLoss: () -> Unit = {
+        val wasUnexpectedAuthLoss = container.repository.currentCredential().isValid()
         showUpdateDialogOnLogin = false
         rootScope.launch {
             container.repository.clearExpiredSession()
+            if (wasUnexpectedAuthLoss) {
+                loginAuthNotice = "登录状态已失效，请重新登录"
+            }
             browserSessionKey++
             route = AppRoute.Login
         }
@@ -261,6 +269,26 @@ private fun Pan115Root(
         val cred = runCatching { container.repository.hydrateSession() }.getOrNull()
         route = if (cred?.isValid() == true) AppRoute.Browser else AppRoute.Login
         updateVm.autoCheckOnce()
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(route) {
+        if (route == AppRoute.Browser) {
+            rootScope.launch {
+                runCatching { container.repository.maintainSessionIfDue() }
+            }
+        }
+    }
+    DisposableEffect(lifecycleOwner, route) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && route == AppRoute.Browser) {
+                rootScope.launch {
+                    runCatching { container.repository.maintainSessionIfDue() }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -311,12 +339,15 @@ private fun Pan115Root(
                         LoginScreen(
                             viewModel = loginVm,
                             updateState = updateState,
+                            initialNotice = loginAuthNotice,
+                            onConsumeNotice = { loginAuthNotice = null },
                             onOpenUpdateDialog = {
                                 showUpdateDialogOnLogin = true
                                 updateVm.openAvailableDialogIfPresent()
                             },
                             onLoginSuccess = {
                                 showUpdateDialogOnLogin = false
+                                loginAuthNotice = null
                                 route = AppRoute.Browser
                             }
                         )

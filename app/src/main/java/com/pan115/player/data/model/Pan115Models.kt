@@ -5,8 +5,12 @@ import kotlinx.serialization.Serializable
 object Pan115Constants {
     // 115 Browser UA is widely accepted by downurl, m3u8, and webapi endpoints
     const val DEFAULT_USER_AGENT = "Mozilla/5.0 115Browser/27.0.5.7"
+    const val WEBVIEW_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 115Browser/36.0.1"
     const val REFERER_115 = "https://115.com/"
     const val VERIFY_WEB_URL = "https://115.com/"
+    const val QR_NOT_CONFIRMED_CODE = 40101017
+    const val QR_EXPIRED_CODE = 40199002
 }
 
 enum class LoginApp(val apiValue: String, val displayName: String, val description: String) {
@@ -19,6 +23,23 @@ enum class LoginApp(val apiValue: String, val displayName: String, val descripti
     companion object {
         fun fromApiValue(value: String?): LoginApp =
             entries.firstOrNull { it.apiValue.equals(value, ignoreCase = true) } ?: ALIPAY_MINI
+
+        /**
+         * Resolves the terminal slot from an explicit [loginApp] value, or falls back to
+         * inferring the slot from 115's UID cookie ssoent segment (`<userId>_<ssoent>_<ts>`).
+         */
+        fun fromCredential(loginApp: String?, uid: String): LoginApp {
+            entries.firstOrNull { it.apiValue.equals(loginApp, ignoreCase = true) }?.let { return it }
+            val ssoent = uid.split('_').getOrNull(1)?.uppercase()
+            return when (ssoent) {
+                "R2" -> ALIPAY_MINI
+                "I1" -> TV
+                "R1" -> WECHAT_MINI
+                "A1" -> WEB
+                "F1", "F3" -> ANDROID
+                else -> ALIPAY_MINI
+            }
+        }
     }
 }
 
@@ -49,6 +70,38 @@ data class QrCodeSession(
     val time: Long,
     val sign: String,
     val qrcodeContent: String
+)
+
+data class PendingQrSession(
+    val uid: String,
+    val time: Long,
+    val sign: String,
+    val qrcodeContent: String,
+    val loginApp: String = LoginApp.ALIPAY_MINI.apiValue,
+    val createdAtMs: Long = 0L
+) {
+    fun isValid(): Boolean =
+        uid.isNotBlank() && time > 0L && sign.isNotBlank() && qrcodeContent.isNotBlank()
+
+    fun isFresh(nowMs: Long, maxAgeMs: Long = DEFAULT_MAX_AGE_MS): Boolean =
+        isValid() && createdAtMs > 0L && nowMs >= createdAtMs && (nowMs - createdAtMs) <= maxAgeMs
+
+    fun toQrCodeSession(): QrCodeSession = QrCodeSession(
+        uid = uid,
+        time = time,
+        sign = sign,
+        qrcodeContent = qrcodeContent
+    )
+
+    companion object {
+        const val DEFAULT_MAX_AGE_MS = 5 * 60 * 1000L
+    }
+}
+
+data class SessionMaintenanceMeta(
+    val credentialIssuedAtMs: Long = 0L,
+    val lastKeepAliveAtMs: Long = 0L,
+    val lastRenewAttemptAtMs: Long = 0L
 )
 
 data class QrCodeStatus(

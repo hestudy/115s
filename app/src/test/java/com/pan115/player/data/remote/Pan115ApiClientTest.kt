@@ -5,6 +5,8 @@ import com.pan115.player.data.model.LoginApp
 import com.pan115.player.data.model.Pan115Constants
 import com.pan115.player.data.model.Pan115Credential
 import com.pan115.player.data.model.Pan115Exception
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -43,6 +45,8 @@ class Pan115ApiClientTest {
             endpoints = Pan115Endpoints(
                 qrTokenUrl = "$base/qr/token",
                 qrStatusUrl = "$base/qr/status",
+                qrScanUrl = "$base/qr/scan",
+                qrConfirmUrl = "$base/qr/confirm",
                 qrLoginTemplate = "$base/qr/login/%s",
                 statusCheckUrl = "$base/status",
                 userInfoUrl = "$base/userinfo",
@@ -399,5 +403,136 @@ class Pan115ApiClientTest {
         }
         assertTrue("Chrome endpoint must be attempted first", paths.any { it.startsWith("/chrome/downurl") })
         assertTrue("Android fallback must execute after malformed chrome payload", paths.any { it.startsWith("/android/downurl") })
+    }
+
+    @Test
+    fun pollQrStatus_handlesExpiredCodeAndStateZeroWithoutStatus() = runTest {
+        val session = com.pan115.player.data.model.QrCodeSession(
+            uid = "u_exp",
+            time = 1700000000L,
+            sign = "sig",
+            qrcodeContent = "https://115.com/scan/dg-u_exp"
+        )
+        server.enqueue(MockResponse().setBody("""{"state":0,"code":40199002,"message":"key invalid","data":{}}"""))
+        val expired1 = api.pollQrStatus(session)
+        assertTrue(expired1.isExpired)
+
+        server.enqueue(MockResponse().setBody("""{"state":0,"code":0,"data":{}}"""))
+        val expired2 = api.pollQrStatus(session)
+        assertTrue(expired2.isExpired)
+    }
+
+    @Test
+    fun validateWebViewCredential_rejectsUnauthenticatedNavResponseWithAuthExpired() = runTest {
+        server.enqueue(
+            MockResponse().setBody("""{"state":false,"data":[],"error":"请先登录,后操作！"}""")
+        )
+        try {
+            api.validateWebViewCredential(credential)
+            fail("Expected AuthExpired for unauthenticated nav response")
+        } catch (_: Pan115Exception.AuthExpired) {
+            // Expected
+        }
+
+        server.enqueue(
+            MockResponse().setBody("""{"state":true,"data":{"user_id":"1001","user_name":"VIPUser","vip":1,"face":"https://img/a.jpg"}}""")
+        )
+        val profile = api.validateWebViewCredential(credential)
+        assertEquals("VIPUser", profile.userName)
+        assertTrue(profile.isVip)
+    }
+
+    @Test
+    fun pollQrStatus_cancellingCoroutineAbortsInFlightLongPollImmediately() = runBlocking {
+        val session = com.pan115.player.data.model.QrCodeSession(
+            uid = "u_hang",
+            time = 1700000000L,
+            sign = "sig",
+            qrcodeContent = "https://115.com/scan/dg-u_hang"
+        )
+        // Simulate a hung 115 long-poll connection that never responds before cancellation
+        server.enqueue(
+            MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE)
+        )
+
+        val job = launch(kotlinx.coroutines.Dispatchers.Default) {
+            api.pollQrStatus(session)
+        }
+        // Wait until the server actually receives the HTTP request
+        val recorded = server.takeRequest(3, java.util.concurrent.TimeUnit.SECONDS)
+        assertNotNull("Expected pollQrStatus to open HTTP request", recorded)
+
+        val startMs = System.currentTimeMillis()
+        job.cancel()
+        job.join()
+        val elapsedMs = System.currentTimeMillis() - startMs
+        assertTrue("Cancelling pollQrStatus must abort promptly (took ${elapsedMs}ms)", elapsedMs < 1000L)
+    }
+
+    @Test
+    fun checkSessionValid_returnsFalseOnHtmlRedirectAndTrueOnJsonStateTrue() = runTest {
+        server.enqueue(MockResponse().setBody("<!DOCTYPE html><html><body>login</body></html>"))
+        assertFalse(api.checkSessionValid())
+
+        server.enqueue(MockResponse().setBody("""{"state":true}"""))
+        assertTrue(api.checkSessionValid())
+    }
+
+    @Test
+    fun selfRenewCredential_runsTokenScanConfirmAndExchangesOnSameTerminalSlot() = runTest {
+        val currentCred = Pan115Credential(
+            uid = "1001_I1_1700000000",
+            cid = "cid_old",
+            seid = "seid_old",
+            kid = "kid_old",
+            userAgent = Pan115Constants.WEBVIEW_USER_AGENT,
+            loginApp = LoginApp.TV.apiValue,
+            userName = "OldName",
+            isVip = true,
+            avatarUrl = "https://img/old.jpg"
+        )
+        server.enqueue(
+            MockResponse().setBody(
+                """{"state":1,"data":{"uid":"renew_uid_1","time":1798600000,"sign":"sig_r","qrcode":"https://115.com/scan/dg-renew_uid_1"}}"""
+            )
+        )
+        server.enqueue(MockResponse().setBody("""{"state":1,"data":{"status":true}}"""))
+        server.enqueue(MockResponse().setBody("""{"state":true,"data":{"status":true}}"""))
+        server.enqueue(
+            MockResponse().setBody(
+                """{
+                    "state":1,
+                    "data":{
+                        "user_name":"",
+                        "is_vip":0,
+                        "cookie":{"UID":"1001_I1_1798600000","CID":"cid_new","SEID":"seid_new","KID":"kid_new"}
+                    }
+                }"""
+            )
+        )
+
+        val renewed = api.selfRenewCredential(currentCred)
+        assertEquals("1001_I1_1798600000", renewed.uid)
+        assertEquals("cid_new", renewed.cid)
+        assertEquals("seid_new", renewed.seid)
+        assertEquals("kid_new", renewed.kid)
+        assertEquals(LoginApp.TV.apiValue, renewed.loginApp)
+        assertEquals(Pan115Constants.WEBVIEW_USER_AGENT, renewed.userAgent)
+        assertEquals("OldName", renewed.userName)
+        assertTrue(renewed.isVip)
+        assertEquals("https://img/old.jpg", renewed.avatarUrl)
+
+        val req1 = server.takeRequest()
+        val req2 = server.takeRequest()
+        val req3 = server.takeRequest()
+        val req4 = server.takeRequest()
+        assertEquals("/qr/token", req1.requestUrl!!.encodedPath)
+        assertEquals("/qr/scan", req2.requestUrl!!.encodedPath)
+        assertEquals("renew_uid_1", req2.requestUrl!!.queryParameter("uid"))
+        assertTrue(req2.getHeader("Cookie").orEmpty().contains("SEID=seid_old"))
+        assertEquals("/qr/confirm", req3.requestUrl!!.encodedPath)
+        assertEquals("renew_uid_1", req3.requestUrl!!.queryParameter("key"))
+        assertEquals("0", req3.requestUrl!!.queryParameter("client"))
+        assertEquals("/qr/login/tv", req4.requestUrl!!.encodedPath)
     }
 }

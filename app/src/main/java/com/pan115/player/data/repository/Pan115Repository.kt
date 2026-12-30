@@ -19,8 +19,11 @@ import com.pan115.player.data.model.FileSortOrder
 import com.pan115.player.data.model.LoginApp
 import com.pan115.player.data.model.Pan115Constants
 import com.pan115.player.data.model.Pan115Credential
+import com.pan115.player.data.model.Pan115Exception
+import com.pan115.player.data.model.PendingQrSession
 import com.pan115.player.data.model.QrCodeSession
 import com.pan115.player.data.model.QrCodeStatus
+import com.pan115.player.data.model.SessionMaintenanceMeta
 import com.pan115.player.data.model.UserSettings
 import com.pan115.player.data.model.VideoPlayInfo
 import com.pan115.player.data.model.VideoStreamSource
@@ -33,23 +36,59 @@ class Pan115Repository(
     private val sessionStore: SessionStore,
     private val database: Pan115Database,
     private val coverCache: CoverCacheManager
-) : BrowserDataSource {
+) : BrowserDataSource, LoginDataSource {
     override val cachedCredential: StateFlow<Pan115Credential> = sessionStore.cachedCredential
     val credentialFlow: Flow<Pan115Credential> = sessionStore.credentialFlow
     override val settingsFlow: Flow<UserSettings> = sessionStore.settingsFlow
     override val recentHistoryFlow: Flow<List<PlaybackHistoryEntity>> = database.playbackHistoryDao().observeRecent(60)
 
+    private val sessionKeeper = SessionKeeper(
+        store = object : SessionKeeperStore {
+            override fun currentCredential(): Pan115Credential = sessionStore.currentCredential()
+            override suspend fun loadMaintenanceMeta(): SessionMaintenanceMeta = sessionStore.loadMaintenanceMeta()
+            override suspend fun updateMaintenanceMeta(transform: (SessionMaintenanceMeta) -> SessionMaintenanceMeta) {
+                sessionStore.updateMaintenanceMeta(transform)
+            }
+            override suspend fun saveRenewedCredential(credential: Pan115Credential, issuedAtMs: Long) {
+                sessionStore.saveCredential(credential, issuedAtMs = issuedAtMs)
+            }
+        },
+        api = object : SessionKeeperApi {
+            override suspend fun checkSessionValid(): Boolean = api.checkSessionValid()
+            override suspend fun selfRenewCredential(currentCred: Pan115Credential): Pan115Credential =
+                api.selfRenewCredential(currentCred)
+        }
+    )
+
     suspend fun hydrateSession(): Pan115Credential = sessionStore.hydrate()
+
+    suspend fun maintainSessionIfDue(): SessionKeeper.MaintenanceOutcome = sessionKeeper.maintainIfDue()
 
     fun currentCredential(): Pan115Credential = sessionStore.currentCredential()
 
-    suspend fun startQrLogin(): QrCodeSession = api.startQrLogin()
+    override suspend fun loadPendingQrSession(): PendingQrSession? = sessionStore.loadPendingQrSession()
 
-    suspend fun pollQrStatus(session: QrCodeSession): QrCodeStatus = api.pollQrStatus(session)
+    override suspend fun savePendingQrSession(session: PendingQrSession) {
+        sessionStore.savePendingQrSession(session)
+    }
 
-    suspend fun completeQrLogin(session: QrCodeSession, app: LoginApp): Pan115Credential {
+    override suspend fun updatePendingQrLoginApp(app: LoginApp) {
+        sessionStore.updatePendingQrLoginApp(app.apiValue)
+    }
+
+    override suspend fun clearPendingQrSession() {
+        sessionStore.clearPendingQrSession()
+    }
+
+    override suspend fun startQrLogin(): QrCodeSession = api.startQrLogin()
+
+    override suspend fun pollQrStatus(session: QrCodeSession): QrCodeStatus = api.pollQrStatus(session)
+
+    override suspend fun completeQrLogin(session: QrCodeSession, app: LoginApp): Pan115Credential {
         val cred = api.finishQrLogin(session, app)
-        sessionStore.saveCredential(cred)
+        val issuedAt = System.currentTimeMillis()
+        sessionStore.saveCredential(cred, issuedAtMs = issuedAt)
+        sessionStore.clearPendingQrSession()
         // Best-effort refresh user profile
         runCatching { api.fetchUserProfile() }.getOrNull()?.let { profile ->
             val updated = cred.copy(
@@ -63,7 +102,7 @@ class Pan115Repository(
         return cred
     }
 
-    suspend fun saveWebViewCredential(
+    override suspend fun saveWebViewCredential(
         uid: String,
         cid: String,
         seid: String,
@@ -78,8 +117,16 @@ class Pan115Repository(
             userAgent = userAgent.ifBlank { Pan115Constants.DEFAULT_USER_AGENT },
             loginApp = LoginApp.WEB.apiValue
         )
-        sessionStore.saveCredential(cred)
-        val profile = runCatching { api.fetchUserProfile() }.getOrNull()
+        // Validate cookies before committing so stale expired WebView cookies never cause
+        // a Browser -> AuthExpired -> Login bounce loop.
+        val profile = try {
+            api.validateWebViewCredential(cred)
+        } catch (e: Pan115Exception.AuthExpired) {
+            clearWebViewCookies()
+            throw e
+        } catch (_: Exception) {
+            null
+        }
         val finalCred = if (profile != null) {
             cred.copy(
                 userName = profile.userName,
@@ -89,7 +136,8 @@ class Pan115Repository(
         } else {
             cred
         }
-        sessionStore.saveCredential(finalCred)
+        sessionStore.saveCredential(finalCred, issuedAtMs = System.currentTimeMillis())
+        sessionStore.clearPendingQrSession()
         return finalCred
     }
 
@@ -97,6 +145,7 @@ class Pan115Repository(
 
     override suspend fun logout() {
         sessionStore.clearCredential()
+        sessionStore.clearPendingQrSession()
         database.cloudItemDao().clearAll()
         database.folderMetaDao().clearAll()
         database.playbackHistoryDao().clearAll()
@@ -106,10 +155,11 @@ class Pan115Repository(
 
     suspend fun clearExpiredSession() {
         sessionStore.clearCredential()
+        sessionStore.clearPendingQrSession()
         clearWebViewCookies()
     }
 
-    private fun clearWebViewCookies() {
+    override fun clearWebViewCookies() {
         runCatching {
             val cm = CookieManager.getInstance()
             cm.removeAllCookies(null)

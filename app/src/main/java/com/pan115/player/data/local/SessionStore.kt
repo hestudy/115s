@@ -9,12 +9,15 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.pan115.player.data.model.FileSortOrder
 import com.pan115.player.data.model.LoginApp
 import com.pan115.player.data.model.Pan115Constants
 import com.pan115.player.data.model.Pan115Credential
+import com.pan115.player.data.model.PendingQrSession
+import com.pan115.player.data.model.SessionMaintenanceMeta
 import com.pan115.player.data.model.UserSettings
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,6 +53,17 @@ class SessionStore(private val context: Context) {
         val GRID_COLUMNS = intPreferencesKey("grid_columns")
         val SORT_ORDER = stringPreferencesKey("sort_order")
         val SORT_ASC = booleanPreferencesKey("sort_asc")
+
+        val PENDING_QR_UID = stringPreferencesKey("pending_qr_uid")
+        val PENDING_QR_TIME = longPreferencesKey("pending_qr_time")
+        val PENDING_QR_SIGN = stringPreferencesKey("pending_qr_sign")
+        val PENDING_QR_CONTENT = stringPreferencesKey("pending_qr_content")
+        val PENDING_QR_APP = stringPreferencesKey("pending_qr_app")
+        val PENDING_QR_CREATED_AT = longPreferencesKey("pending_qr_created_at")
+
+        val CREDENTIAL_ISSUED_AT = longPreferencesKey("credential_issued_at")
+        val LAST_KEEP_ALIVE_AT = longPreferencesKey("last_keep_alive_at")
+        val LAST_RENEW_ATTEMPT_AT = longPreferencesKey("last_renew_attempt_at")
     }
 
     private val _cachedCredential = MutableStateFlow(Pan115Credential())
@@ -92,7 +106,10 @@ class SessionStore(private val context: Context) {
 
     fun currentCredential(): Pan115Credential = _cachedCredential.value
 
-    suspend fun saveCredential(credential: Pan115Credential) {
+    suspend fun saveCredential(
+        credential: Pan115Credential,
+        issuedAtMs: Long? = null
+    ) {
         _cachedCredential.value = credential
         context.pan115DataStore.edit { prefs ->
             prefs[Keys.UID] = credential.uid
@@ -104,6 +121,11 @@ class SessionStore(private val context: Context) {
             prefs[Keys.USER_NAME] = credential.userName
             prefs[Keys.IS_VIP] = credential.isVip
             prefs[Keys.AVATAR_URL] = credential.avatarUrl
+            if (issuedAtMs != null && issuedAtMs > 0L) {
+                prefs[Keys.CREDENTIAL_ISSUED_AT] = issuedAtMs
+                prefs[Keys.LAST_KEEP_ALIVE_AT] = issuedAtMs
+                prefs.remove(Keys.LAST_RENEW_ATTEMPT_AT)
+            }
         }
     }
 
@@ -117,6 +139,44 @@ class SessionStore(private val context: Context) {
             prefs.remove(Keys.USER_NAME)
             prefs.remove(Keys.IS_VIP)
             prefs.remove(Keys.AVATAR_URL)
+            prefs.remove(Keys.CREDENTIAL_ISSUED_AT)
+            prefs.remove(Keys.LAST_KEEP_ALIVE_AT)
+            prefs.remove(Keys.LAST_RENEW_ATTEMPT_AT)
+        }
+    }
+
+    suspend fun loadMaintenanceMeta(): SessionMaintenanceMeta {
+        val prefs = context.pan115DataStore.data.first()
+        return SessionMaintenanceMeta(
+            credentialIssuedAtMs = prefs[Keys.CREDENTIAL_ISSUED_AT] ?: 0L,
+            lastKeepAliveAtMs = prefs[Keys.LAST_KEEP_ALIVE_AT] ?: 0L,
+            lastRenewAttemptAtMs = prefs[Keys.LAST_RENEW_ATTEMPT_AT] ?: 0L
+        )
+    }
+
+    suspend fun updateMaintenanceMeta(transform: (SessionMaintenanceMeta) -> SessionMaintenanceMeta) {
+        context.pan115DataStore.edit { prefs ->
+            val current = SessionMaintenanceMeta(
+                credentialIssuedAtMs = prefs[Keys.CREDENTIAL_ISSUED_AT] ?: 0L,
+                lastKeepAliveAtMs = prefs[Keys.LAST_KEEP_ALIVE_AT] ?: 0L,
+                lastRenewAttemptAtMs = prefs[Keys.LAST_RENEW_ATTEMPT_AT] ?: 0L
+            )
+            val updated = transform(current)
+            if (updated.credentialIssuedAtMs > 0L) {
+                prefs[Keys.CREDENTIAL_ISSUED_AT] = updated.credentialIssuedAtMs
+            } else {
+                prefs.remove(Keys.CREDENTIAL_ISSUED_AT)
+            }
+            if (updated.lastKeepAliveAtMs > 0L) {
+                prefs[Keys.LAST_KEEP_ALIVE_AT] = updated.lastKeepAliveAtMs
+            } else {
+                prefs.remove(Keys.LAST_KEEP_ALIVE_AT)
+            }
+            if (updated.lastRenewAttemptAtMs > 0L) {
+                prefs[Keys.LAST_RENEW_ATTEMPT_AT] = updated.lastRenewAttemptAtMs
+            } else {
+                prefs.remove(Keys.LAST_RENEW_ATTEMPT_AT)
+            }
         }
     }
 
@@ -132,6 +192,55 @@ class SessionStore(private val context: Context) {
             prefs[Keys.GRID_COLUMNS] = updated.gridColumns
             prefs[Keys.SORT_ORDER] = updated.sortOrder.apiValue
             prefs[Keys.SORT_ASC] = updated.sortAscending
+        }
+    }
+
+    suspend fun loadPendingQrSession(): PendingQrSession? {
+        val prefs = context.pan115DataStore.data.first()
+        val uid = prefs[Keys.PENDING_QR_UID].orEmpty()
+        val time = prefs[Keys.PENDING_QR_TIME] ?: 0L
+        val sign = prefs[Keys.PENDING_QR_SIGN].orEmpty()
+        val content = prefs[Keys.PENDING_QR_CONTENT].orEmpty()
+        val loginApp = prefs[Keys.PENDING_QR_APP].orEmpty().ifBlank { LoginApp.ALIPAY_MINI.apiValue }
+        val createdAtMs = prefs[Keys.PENDING_QR_CREATED_AT] ?: 0L
+        val candidate = PendingQrSession(
+            uid = uid,
+            time = time,
+            sign = sign,
+            qrcodeContent = content,
+            loginApp = loginApp,
+            createdAtMs = createdAtMs
+        )
+        return candidate.takeIf { it.isValid() }
+    }
+
+    suspend fun savePendingQrSession(session: PendingQrSession) {
+        context.pan115DataStore.edit { prefs ->
+            prefs[Keys.PENDING_QR_UID] = session.uid
+            prefs[Keys.PENDING_QR_TIME] = session.time
+            prefs[Keys.PENDING_QR_SIGN] = session.sign
+            prefs[Keys.PENDING_QR_CONTENT] = session.qrcodeContent
+            prefs[Keys.PENDING_QR_APP] = session.loginApp
+            prefs[Keys.PENDING_QR_CREATED_AT] = session.createdAtMs
+        }
+    }
+
+    suspend fun updatePendingQrLoginApp(loginApp: String) {
+        context.pan115DataStore.edit { prefs ->
+            if (!prefs[Keys.PENDING_QR_UID].isNullOrBlank()) {
+                prefs[Keys.PENDING_QR_APP] = loginApp
+            }
+        }
+    }
+
+    suspend fun clearPendingQrSession() {
+        context.pan115DataStore.edit { prefs ->
+            prefs.remove(Keys.PENDING_QR_UID)
+            prefs.remove(Keys.PENDING_QR_TIME)
+            prefs.remove(Keys.PENDING_QR_SIGN)
+            prefs.remove(Keys.PENDING_QR_CONTENT)
+            prefs.remove(Keys.PENDING_QR_APP)
+            prefs.remove(Keys.PENDING_QR_CREATED_AT)
         }
     }
 }
